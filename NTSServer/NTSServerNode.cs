@@ -18,6 +18,7 @@
 #region Usings
 
 using System.Globalization;
+using System.Net.Sockets;
 using System.Diagnostics.CodeAnalysis;
 
 using Newtonsoft.Json;
@@ -550,6 +551,16 @@ namespace cloud.charging.open.NTSServer
         /// </summary>
         protected override async Task OnListening()
         {
+
+            // The sockets systemd handed over for the ports of the time server -
+            // ListenDatagram= and ListenStream= of a .socket unit, as
+            // --systemd-socket writes them -, taken now and said once: every
+            // server made answers on them, in upstream mode only once the
+            // upstream servers gave a time.
+            HandedOverSocketsFor(Host.Settings.NTPPort,   SocketType.Dgram,  "NTP");
+            HandedOverSocketsFor(Host.Settings.NTSKEPort, SocketType.Stream, "NTS-KE over TLS");
+
+            Host.HandedOverSockets = (port, socketType) => [ .. HandedOverSockets.AllFor(port, socketType).Select(handedOver => handedOver.Socket) ];
 
             Host.ProbePorts();
 

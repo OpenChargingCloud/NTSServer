@@ -132,6 +132,19 @@ namespace cloud.charging.open.NTSServer
         public String?             MasterKeysFile { get; }
 
         /// <summary>
+        /// The sockets somebody else bound for a port - systemd, for a .socket
+        /// unit: UDP for NTP, TCP for NTS-KE -, which every server made answers
+        /// on instead of binding that port itself; none by default.
+        /// </summary>
+        /// <remarks>
+        /// Asked each time a server is made, with the ports it is made for: the
+        /// sockets outlive every server, as a .socket unit's outlive the
+        /// process, and a port changed meanwhile has none, unless the unit
+        /// holds that one as well.
+        /// </remarks>
+        public Func<IPPort, SocketType, IReadOnlyList<Socket>>  HandedOverSockets  { get; set; } = (port, socketType) => [];
+
+        /// <summary>
         /// Whether a server runs and answers.
         /// </summary>
         public Boolean             IsServing
@@ -271,8 +284,12 @@ namespace cloud.charging.open.NTSServer
 
             var address = ListenAddress();
 
-            Probe(address, SocketType.Dgram,  ProtocolType.Udp, Settings.NTPPort,   NTPPort);
-            Probe(address, SocketType.Stream, ProtocolType.Tcp, Settings.NTSKEPort, NTSKEPort);
+            // A port held by sockets somebody else bound is had already.
+            if (HandedOverSockets(Settings.NTPPort,   SocketType.Dgram). Count == 0)
+                Probe(address, SocketType.Dgram,  ProtocolType.Udp, Settings.NTPPort,   NTPPort);
+
+            if (HandedOverSockets(Settings.NTSKEPort, SocketType.Stream).Count == 0)
+                Probe(address, SocketType.Stream, ProtocolType.Tcp, Settings.NTSKEPort, NTSKEPort);
 
         }
 
@@ -688,7 +705,9 @@ namespace cloud.charging.open.NTSServer
             if (Description is null)
                 return "the clock is not described";
 
-            var description = Description;
+            var description   = Description;
+            var ntpSockets    = HandedOverSockets(Settings.NTPPort,   SocketType.Dgram);
+            var ntskeSockets  = HandedOverSockets(Settings.NTSKEPort, SocketType.Stream);
 
             var made = new NornNTSServer(
                            Description:                   I18NString.Create("The NTS server of this node"),
@@ -723,7 +742,12 @@ namespace cloud.charging.open.NTSServer
                            RateLimiter:                   Settings.RateLimit
                                                               ? new NTPRateLimiter(TimeProvider: Clock)
                                                               : null,
-                           TimeProvider:                  Clock
+                           TimeProvider:                  Clock,
+
+                           // Answered on and never closed by the server: the
+                           // next one made answers on them again.
+                           InheritedNTPSockets:           ntpSockets,
+                           InheritedNTSKESockets:         ntskeSockets
                        );
 
             made.OnSSHKeyExchange += Remember;
@@ -750,7 +774,12 @@ namespace cloud.charging.open.NTSServer
             Generations++;
 
             log.Notice($"NTS-KE is answered on TCP port {Settings.NTSKEPort} (TLS 1.3, {Identity.Subject}, SHA-256 {Identity.Fingerprint}), " +
-                       $"NTP and NTP+NTS on UDP port {Settings.NTPPort}, on {TimeServerSettings.TextOf(Settings.Listen)}" +
+                       $"NTP and NTP+NTS on UDP port {Settings.NTPPort}, " +
+                       (ntpSockets.Count > 0 && ntskeSockets.Count > 0
+                            ? "on the sockets systemd handed over"
+                            : ntpSockets.Count > 0 || ntskeSockets.Count > 0
+                                  ? $"on the sockets systemd handed over for {(ntpSockets.Count > 0 ? "NTP" : "NTS-KE")} and on {TimeServerSettings.TextOf(Settings.Listen)} for the other"
+                                  : $"on {TimeServerSettings.TextOf(Settings.Listen)}") +
                        (AdvertisedNTP is not null ? $"; the key exchange names {AdvertisedNTP} as the NTP server" : "") +
                        $". The clock is described as {description}.",
                        "ntsserver");
