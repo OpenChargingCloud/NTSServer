@@ -108,7 +108,7 @@ export const timeServerPage: Page = {
                               : nothing}
                         ${kv('Server made', Status.generations === 1
                                                 ? 'once'
-                                                : `${Status.generations} times - anew whenever what the answers say of the clock changes`)}
+                                                : `${Status.generations} times - anew where its ports, address or settings changed, or after holdover`)}
                     </div>
 
                 </section>
@@ -197,7 +197,23 @@ export const timeServerPage: Page = {
         /** What NTS-KE over TLS shows, and how a client is told to trust it. */
         function ntsKECard(Status: TimeServerStatus): TemplateResult {
 
-            const tls = Status.ntsKE.tls;
+            const enabled       = Status.ntsKE.enabled ?? true;
+            const tls           = Status.ntsKE.tls;
+            const intermediates = tls.intermediates ?? 0;
+
+            if (!enabled)
+                return html`
+                    <section class="card" id="ntske-tls">
+
+                        <h2><i class="fa-solid fa-lock"></i> NTS-KE over TLS</h2>
+
+                        <p class="nts-state">
+                            <span class="chip" id="ntske-tls-state">off</span>
+                            <span class="muted">Key exchanges are offered over SSH alone.</span>
+                        </p>
+
+                    </section>
+                `;
 
             return html`
                 <section class="card" id="ntske-tls">
@@ -207,6 +223,7 @@ export const timeServerPage: Page = {
                     <div class="kv-list">
                         ${kv('Port',         `TCP ${Status.ntsKE.port}, on ${Status.listen}`)}
                         ${kv('Certificate',  tls.subject)}
+                        ${intermediates > 0 ? kv('Chain', `${intermediates} intermediate CA certificate${intermediates === 1 ? '' : 's'}`) : nothing}
                         ${kv('Valid for',    tls.names.join(', '))}
                         ${kv('Valid until',  formatTimestamp(tls.notAfter))}
                         ${kv('From',         tls.source)}
@@ -235,8 +252,14 @@ export const timeServerPage: Page = {
         }
 
 
-        /** Where NTP answers, and what the key exchange names to its clients. */
+        /** Where NTP answers, which protocols are served, and what the key exchange names to its clients. */
         function ntpCard(Status: TimeServerStatus): TemplateResult {
+
+            const plainNTP    = Status.ntp.plainNTP ?? true;
+            const ntpv5       = Status.ntp.ntpv5 ?? false;
+            const interleaved = Status.ntp.interleavedMode ?? 'everyone';
+            const overTLS     = Status.ntpOverTLS;
+            const access      = Status.access;
 
             return html`
                 <section class="card" id="ntp">
@@ -244,8 +267,16 @@ export const timeServerPage: Page = {
                     <h2><i class="fa-solid fa-satellite-dish"></i> NTP and NTP+NTS</h2>
 
                     <div class="kv-list">
-                        ${kv('Port',  `UDP ${Status.ntp.port}, on ${Status.listen}`)}
-                        ${kv('Named', Status.ntp.advertised ?? 'nothing: a client asks the host it made the key exchange with, on port 123')}
+                        ${kv('Port',      `UDP ${Status.ntp.port}, on ${Status.listen}`)}
+                        ${kv('Protocols', `${plainNTP ? 'NTPv4 and NTP+NTS' : 'NTP+NTS alone (plain NTP ignored)'}${ntpv5 ? ', NTPv5 (draft)' : ''}`)}
+                        ${interleaved !== 'everyone' ? kv('Interleaved', interleavedWords(interleaved)) : nothing}
+                        ${overTLS?.enabled === true && overTLS.port !== null
+                              ? kv('NTP over TLS', `TCP ${overTLS.port}, on ${Status.listen}${overTLS.clientCertificates ? ' (client certificate required)' : ''}`)
+                              : nothing}
+                        ${access !== undefined && !access.everyone
+                              ? kv('Access', `allow ${access.allow.length > 0 ? access.allow.join(', ') : 'all'}; deny ${access.deny.length > 0 ? access.deny.join(', ') : 'none'}`)
+                              : nothing}
+                        ${kv('Named',     Status.ntp.advertised ?? 'nothing: a client asks the host it made the key exchange with, on port 123')}
                     </div>
 
                 </section>
@@ -254,7 +285,7 @@ export const timeServerPage: Page = {
         }
 
 
-        /** NTS-KE over SSH, in a few lines: the NTS clients page has the rest. */
+        /** NTS-KE (and NTP) over SSH, in a few lines: the NTS clients page has the rest. */
         function sshCard(Status: TimeServerStatus): TemplateResult {
 
             const ssh     = Status.ssh;
@@ -279,6 +310,11 @@ export const timeServerPage: Page = {
 
                     <div class="kv-list">
                         ${kv('Subsystem',    html`<code>${ssh.subsystem}</code>`)}
+                        ${ssh.ntp === true || ssh.ntpServed === true
+                              ? kv('NTP over SSH', ssh.ntpServed === true
+                                                       ? html`<span class="chip ok">served</span> <code>${ssh.ntpSubsystem ?? 'ntp@open.charging.cloud'}</code>`
+                                                       : 'switched on, not served')
+                              : nothing}
                         ${kv('Host key',     ssh.hostKey ?? 'not known yet')}
                         ${kv('NTS clients',  html`<a href="${toURL('/ntsServer/clients')}">${ssh.clients.length} - ${enabled} of them switched on</a>`)}
                         ${kv('Key exchanges', html`<span id="ssh-exchanges">${served} served and ${refused} turned away since the start${last !== undefined ? `, the last served ${formatSince(last)}` : ''}</span>`)}
@@ -428,13 +464,16 @@ export const timeServerPage: Page = {
         /** What it answered since the program started. */
         function answeredCard(Status: TimeServerStatus): TemplateResult {
 
+            const shown = Object.entries(Status.metrics).
+                                 filter(([ name, value ]) => !nonzeroOnlyMetrics.has(name) || value > 0);
+
             return html`
                 <section class="card" id="answered">
 
                     <h2><i class="fa-solid fa-chart-simple"></i> Answered</h2>
 
                     <div class="kv-list">
-                        ${Object.entries(Status.metrics).map(([ name, value ]) => kv(metricWords[name] ?? humanizeKey(name), String(value)))}
+                        ${shown.map(([ name, value ]) => kv(metricWords[name] ?? humanizeKey(name), String(value)))}
                     </div>
 
                 </section>
@@ -716,22 +755,76 @@ export function signingStateChip(State: SigningKey['state']): TemplateResult {
 
 }
 
-/** The names of what was counted, as a line says them. */
+/** What interleaved-mode policy is in effect (RFC 9769). */
+function interleavedWords(Policy: NonNullable<TimeServerStatus['ntp']['interleavedMode']>): string {
+
+    switch (Policy)
+    {
+        case 'authenticatedOnly':  return 'NTS-authenticated queries only';
+        case 'disabled':           return 'disabled';
+        default:                   return 'everyone';
+    }
+
+}
+
+/** The names of what was counted, as a line says them (all 32 NTSServerMetrics counters). */
 const metricWords: Record<string, string> = {
-    ntpRequestsReceived:       'NTP requests',
-    ntpResponsesSent:          'NTP answers',
-    ntpSignedResponsesSent:    'NTP answers signed',
-    ntpRequestsInvalid:        'NTP requests that were none',
-    ntpRequestsRejected:       'NTP requests refused',
-    ntpRequestsRateLimited:    'NTP requests over the rate',
-    ntpKissesOfDeathSent:      'Kisses of death',
-    ntpRequestFailures:        'NTP requests that failed',
-    ntsKEConnectionsAccepted:  'Key exchanges begun',
-    ntsKEConnectionsRejected:  'Key exchanges refused',
-    ntsKEHandshakeFailures:    'TLS handshakes that failed',
-    ntsKERequestsInvalid:      'Key exchanges that were none',
-    ntsKEResponsesSent:        'Key exchanges answered'
+    ntpRequestsReceived:              'NTP requests',
+    ntpResponsesSent:                 'NTP answers',
+    ntpSignedResponsesSent:           'NTP answers signed',
+    ntpPlainRequestsIgnored:          'Plain NTP requests ignored',
+    ntpRequestsDenied:                'NTP requests denied by access list',
+    ntpRequestsInvalid:               'NTP requests that were none',
+    ntpRequestsRejected:              'NTP requests refused',
+    ntpRequestsRateLimited:           'NTP requests over the rate',
+    ntpKissesOfDeathSent:             'Kisses of death',
+    ntpRequestFailures:               'NTP requests that failed',
+    ntsKEConnectionsAccepted:         'Key exchanges begun',
+    ntsKEConnectionsDenied:           'Key exchanges denied by access list',
+    ntsKEConnectionsRejected:         'Key exchanges refused',
+    ntsKEHandshakeFailures:           'TLS handshakes that failed',
+    ntsKERequestsInvalid:             'Key exchanges that were none',
+    ntsKEResponsesSent:               'Key exchanges answered',
+    ntpv5RequestsReceived:            'NTPv5 requests',
+    ntpv5ResponsesSent:               'NTPv5 answers',
+    ntpv5AuthenticatedResponsesSent:  'NTPv5 answers authenticated',
+    ntpv5InterleavedResponsesSent:    'NTPv5 interleaved answers',
+    ntpv5AuthenticationNAKsSent:      'NTPv5 authentication NAKs',
+    ntpOverTLSConnectionsAccepted:    'NTP-over-TLS connections',
+    ntpOverTLSConnectionsDenied:      'NTP-over-TLS connections denied',
+    ntpOverTLSConnectionsRejected:    'NTP-over-TLS connections refused',
+    ntpOverTLSHandshakeFailures:      'NTP-over-TLS handshakes that failed',
+    ntpOverTLSRequestsReceived:       'NTP-over-TLS requests',
+    ntpOverTLSRequestsInvalid:        'NTP-over-TLS requests that were none',
+    ntpOverTLSResponsesSent:          'NTP-over-TLS answers',
+    ntpOverSSHChannelsOpened:         'NTP-over-SSH channels opened',
+    ntpOverSSHChannelsRejected:       'NTP-over-SSH channels refused',
+    ntpOverSSHRequestsReceived:       'NTP-over-SSH requests',
+    ntpOverSSHProtocolErrors:         'NTP-over-SSH protocol errors'
 };
+
+/** Optional-transport and policy-denial counters shown once they have counted something. */
+const nonzeroOnlyMetrics = new Set<string>([
+    'ntpPlainRequestsIgnored',
+    'ntpRequestsDenied',
+    'ntsKEConnectionsDenied',
+    'ntpv5RequestsReceived',
+    'ntpv5ResponsesSent',
+    'ntpv5AuthenticatedResponsesSent',
+    'ntpv5InterleavedResponsesSent',
+    'ntpv5AuthenticationNAKsSent',
+    'ntpOverTLSConnectionsAccepted',
+    'ntpOverTLSConnectionsDenied',
+    'ntpOverTLSConnectionsRejected',
+    'ntpOverTLSHandshakeFailures',
+    'ntpOverTLSRequestsReceived',
+    'ntpOverTLSRequestsInvalid',
+    'ntpOverTLSResponsesSent',
+    'ntpOverSSHChannelsOpened',
+    'ntpOverSSHChannelsRejected',
+    'ntpOverSSHRequestsReceived',
+    'ntpOverSSHProtocolErrors'
+]);
 
 /** The file the certificate is downloaded as: named after the first name it is made out to. */
 export function pemFileName(Names: readonly string[]): string {

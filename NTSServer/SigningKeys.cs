@@ -72,9 +72,9 @@ namespace cloud.charging.open.NTSServer
     /// asked for none in particular - with the valid one that began last, and
     /// hands out the public keys of the valid ones and of those that begin
     /// within a day in the key exchange. It keeps them only as long as one
-    /// server runs, and a server here is made anew whenever the description of
-    /// the clock changes: so they are kept here, and handed to every server
-    /// made.
+    /// server runs, and a server here is made anew where its ports, address or
+    /// listener settings change, or after it stopped answering: so they are
+    /// kept here, and handed to every server made.
     /// </para>
     /// <para>
     /// The first start makes one key, without a first day: valid at once and

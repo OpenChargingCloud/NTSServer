@@ -81,15 +81,18 @@ export const ntsClientsPage: Page = {
         }
 
 
-        /** Whether NTS-KE is served over SSH, where, and how a client asks for it. */
+        /** Whether NTS-KE and NTP are served over SSH, where, and how a client asks for them. */
         function serviceCard(SSH: KeyExchangeOverSSH): TemplateResult {
 
-            const onlyHere = SSH.url !== null && /\/\/(127\.0\.0\.1|\[::1\]|localhost)[:/]/.test(SSH.url);
+            const onlyHere     = SSH.url !== null && /\/\/(127\.0\.0\.1|\[::1\]|localhost)[:/]/.test(SSH.url);
+            const ntpEnabled   = SSH.ntp ?? false;
+            const ntpServed    = SSH.ntpServed ?? false;
+            const ntpSubsystem = SSH.ntpSubsystem ?? 'ntp@open.charging.cloud';
 
             return html`
                 <section class="card" id="ntske-ssh">
 
-                    <h2><i class="fa-solid fa-terminal"></i> NTS-KE over SSH</h2>
+                    <h2><i class="fa-solid fa-terminal"></i> NTS-KE and NTP over SSH</h2>
 
                     <p class="nts-state">
                         ${SSH.served
@@ -101,28 +104,41 @@ export const ntsClientsPage: Page = {
                                     : html`<span class="chip" id="ssh-served">off</span>`}
                     </p>
 
-                    ${SSH.served && onlyHere ? html`
+                    ${(SSH.served || ntpServed) && onlyHere ? html`
                         <div class="notice" id="ssh-only-here">
                             The SSH server listens on this machine only, so no other machine can reach it: start with
-                            <code>--any</code> for NTS-KE over SSH in the local network.
+                            <code>--any</code> for NTS-KE and NTP over SSH in the local network.
                         </div>
                     ` : nothing}
 
                     <div class="kv-list">
-                        <div class="kv"><span class="k">Subsystem</span> <span class="v"><code>${SSH.subsystem}</code></span></div>
+                        <div class="kv"><span class="k">NTS-KE subsystem</span> <span class="v"><code>${SSH.subsystem}</code></span></div>
+                        <div class="kv"><span class="k">NTP over SSH</span>
+                            <span class="v">
+                                ${ntpServed
+                                      ? html`<span class="chip ok" id="ssh-ntp-served">served</span> <code>${ntpSubsystem}</code>`
+                                      : ntpEnabled
+                                            ? html`<span class="chip warn" id="ssh-ntp-served">switched on, not served</span> <code>${ntpSubsystem}</code>`
+                                            : html`<span class="chip" id="ssh-ntp-served">off</span> <code>${ntpSubsystem}</code>`}
+                            </span>
+                        </div>
                         <div class="kv"><span class="k">Host key</span>  <span class="v"><code class="fingerprint" id="host-key">${SSH.hostKey ?? 'not known yet'}</code></span></div>
                     </div>
 
                     <p class="hint">
                         A client holds this server to its host key, signs in under its name with one of its keys and asks
-                        for the subsystem - OpenSSH does it with <code>ssh -s</code>. The key exchange runs as over TLS,
-                        and NTP afterwards is the same.
+                        for the subsystem - OpenSSH does it with <code>ssh -s</code>. With NTP over SSH switched on, the
+                        same clients may query time directly on <code>${ntpSubsystem}</code> without UDP.
                     </p>
 
                     <div class="form-actions">
                         <button type="button" class="btn" id="switch-ssh" ?disabled=${!mayChange}
                                 @click=${() => void change({ enabled: !SSH.enabled }, SSH.enabled ? 'Switched off.' : 'Switched on.')}>
                             ${SSH.enabled ? 'Switch NTS-KE over SSH off' : 'Switch NTS-KE over SSH on'}
+                        </button>
+                        <button type="button" class="btn" id="switch-ssh-ntp" ?disabled=${!mayChange}
+                                @click=${() => void change({ ntp: !ntpEnabled }, ntpEnabled ? 'NTP over SSH switched off.' : 'NTP over SSH switched on.')}>
+                            ${ntpEnabled ? 'Switch NTP over SSH off' : 'Switch NTP over SSH on'}
                         </button>
                     </div>
 

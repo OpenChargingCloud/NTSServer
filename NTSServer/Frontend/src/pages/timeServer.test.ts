@@ -160,6 +160,37 @@ describe('the time server', () => {
         assert.match(root.querySelector('#ntske-tls')!.textContent!, /Self-signed/);
         assert.match(root.querySelector('#ntske-ssh')!.textContent!, /2 - 1 of them switched on/);
         assert.match(root.querySelector('#answered')!.textContent!, /NTP answers\s+11/);
+        assert.doesNotMatch(root.querySelector('#time-handed-out')!.textContent!, /what the answers say of the clock changes/);
+
+    });
+
+    it('shows SSH-only NTS-KE, NTS-only NTPv5, NTP over TLS, access lists and active transport counters', async () => {
+
+        const custom = {
+            ...status(false),
+            ntsKE:       { enabled: false, port: 4460, tls: (status(false)['ntsKE'] as { tls: unknown }).tls },
+            ntp:         { port: 123, advertised: 'time.lan:123', plainNTP: false, ntpv5: true, interleavedMode: 'authenticatedOnly' },
+            ntpOverTLS:  { enabled: true, port: 4461, clientCertificates: true, idleTimeoutSeconds: 30 },
+            access:      { everyone: false, allow: [ '192.168.1.0/24' ], deny: [ '10.0.0.0/8' ] },
+            ssh:         { ...(status(false)['ssh'] as Record<string, unknown>), ntp: true, ntpServed: true, ntpSubsystem: 'ntp@open.charging.cloud' },
+            metrics:     { ntpRequestsReceived: 12, ntpResponsesSent: 11, ntpPlainRequestsIgnored: 4, ntpv5ResponsesSent: 5,
+                           ntpOverTLSResponsesSent: 3, ntpOverSSHRequestsReceived: 2, ntpRequestsDenied: 0 }
+        };
+
+        const root = await open(timeServerPage, '/ntsServer', [ 'timeserver:read' ],
+                                () => custom, root => root.querySelector('#time-handed-out') !== null);
+
+        assert.equal(root.querySelector('#ntske-tls-state')!.textContent, 'off');
+        assert.match(root.querySelector('#ntp')!.textContent!, /NTP\+NTS alone \(plain NTP ignored\), NTPv5 \(draft\)/);
+        assert.match(root.querySelector('#ntp')!.textContent!, /NTS-authenticated queries only/);
+        assert.match(root.querySelector('#ntp')!.textContent!, /TCP 4461, on 0\.0\.0\.0 \(client certificate required\)/);
+        assert.match(root.querySelector('#ntp')!.textContent!, /allow 192\.168\.1\.0\/24; deny 10\.0\.0\.0\/8/);
+        assert.match(root.querySelector('#ntske-ssh')!.textContent!, /ntp@open\.charging\.cloud/);
+        assert.match(root.querySelector('#answered')!.textContent!, /Plain NTP requests ignored\s+4/);
+        assert.match(root.querySelector('#answered')!.textContent!, /NTPv5 answers\s+5/);
+        assert.match(root.querySelector('#answered')!.textContent!, /NTP-over-TLS answers\s+3/);
+        assert.match(root.querySelector('#answered')!.textContent!, /NTP-over-SSH requests\s+2/);
+        assert.doesNotMatch(root.querySelector('#answered')!.textContent!, /denied by access list/, 'zero optional counters stay hidden');
 
     });
 

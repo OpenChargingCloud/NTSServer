@@ -18,8 +18,10 @@
 #region Usings
 
 using System.Globalization;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Diagnostics.CodeAnalysis;
+using System.Security.Cryptography.X509Certificates;
 
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -28,6 +30,7 @@ using org.GraphDefined.Vanaheimr.Illias;
 using org.GraphDefined.Vanaheimr.Hermod;
 using org.GraphDefined.Vanaheimr.Hermod.DNS;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+using org.GraphDefined.Vanaheimr.Norn.NTP;
 using org.GraphDefined.Vanaheimr.Norn.NTS;
 
 using cloud.charging.open.protocols.WWCP.Node;
@@ -40,6 +43,8 @@ using cloud.charging.open.protocols.WWCP.Node.SecureShell;
 using cloud.charging.open.NTSServer.SecureShell;
 using cloud.charging.open.NTSServer.CommandLine;
 
+using NornNTSServer = org.GraphDefined.Vanaheimr.Norn.NTS.NTSServer;
+
 #endregion
 
 namespace cloud.charging.open.NTSServer
@@ -47,7 +52,8 @@ namespace cloud.charging.open.NTSServer
 
     /// <summary>
     /// One time server for a local network: a WWCP node that answers NTS-KE
-    /// over TLS 1.3 and over SSH, and NTP and NTP+NTS - with the time of this
+    /// over TLS 1.3 and over SSH, NTP and NTP+NTS (NTPv4 and optional NTPv5),
+    /// and optional NTP over TLS and NTP over SSH - with the time of this
     /// machine, or with the time of a group of upstream NTS servers it follows.
     /// </summary>
     /// <remarks>
@@ -56,7 +62,8 @@ namespace cloud.charging.open.NTSServer
     /// answers (see <see cref="TimeServerHost"/>), the clock it hands out (see
     /// <see cref="ServedClock"/>), what keeps that clock to upstream servers in
     /// upstream mode (see <see cref="UpstreamDiscipline"/>), and the machines
-    /// that may make key exchanges over SSH (see <see cref="NTSClientSSHSignIns"/>).
+    /// that may make key exchanges and NTP queries over SSH (see
+    /// <see cref="NTSClientSSHSignIns"/>).
     /// </para>
     /// <para>
     /// What every program of this family has - the sign-in, the name servers,
@@ -64,8 +71,8 @@ namespace cloud.charging.open.NTSServer
     /// certificate store, the SSH server with its command line, and the log -
     /// is the node below. The upstream servers are one of its NTS groups, so
     /// that they are written, held to their certificates and looked at where
-    /// every node's time servers are. And the SSH server NTS-KE over SSH runs
-    /// in is the node's, beside its command line.
+    /// every node's time servers are. And the SSH server NTS-KE and NTP over
+    /// SSH run in is the node's, beside its command line.
     /// </para>
     /// </remarks>
     public class NTSServerNode : WWCPNode
@@ -105,18 +112,24 @@ namespace cloud.charging.open.NTSServer
         /// <summary>
         /// The kinds of certificate the node's store keeps: the four of TLS -
         /// the roots and certificates the upstream time servers and the name
-        /// servers are held to - and the TLS server identity, which NTS-KE over
-        /// TLS shows where one is there for "ntske", and the web interface
-        /// where the "web" section asks for one.
+        /// servers are held to, and the client roots NTP-over-TLS clients are
+        /// held to where mTLS is switched on - and the TLS server identity,
+        /// which NTS-KE over TLS and NTP over TLS show where one is there for
+        /// "ntske", and the web interface where the "web" section asks for one.
         /// </summary>
         public static readonly      IReadOnlyList<CertificateKind>  CertificateKinds  = [ .. CertificateKindExtensions.TLS, CertificateKind.TLSServerIdentity ];
 
         /// <summary>
         /// The listener a TLS server identity of the store may be told it is
-        /// shown on: NTS-KE over TLS. An identity told nothing is shown on every
-        /// listener, NTS-KE's among them.
+        /// shown on: NTS-KE and NTP over TLS. An identity told nothing is shown
+        /// on every listener, NTS-KE's among them.
         /// </summary>
         public const                String    NTSKEListener     = "ntske";
+
+        /// <summary>
+        /// What the log and the SSH page call the NTP-over-SSH subsystem.
+        /// </summary>
+        public const                String    NTPOverSSHLabel   = "NTP over SSH";
 
         /// <summary>
         /// The directory beside the configuration file the time server keeps its
@@ -132,6 +145,7 @@ namespace cloud.charging.open.NTSServer
         public const                String    HTTPRoot          = "cloud.charging.open.NTSServer.HTTPRoot.";
 
         private          Boolean                                         ntskeOverSSHServed;
+        private          Boolean                                         ntpOverSSHServed;
         private readonly Func<TimeServerSettings, TimeServerSettings>?   commandLine;
         private readonly SemaphoreSlim                                   settingsGate = new (1, 1);
 
@@ -160,7 +174,7 @@ namespace cloud.charging.open.NTSServer
         public UpstreamDiscipline?  Upstream      { get; private set; }
 
         /// <summary>
-        /// The machines that may make key exchanges over SSH.
+        /// The machines that may make key exchanges (and NTP queries) over SSH.
         /// </summary>
         public NTSClientSSHSignIns  SSHClients    { get; }
 
@@ -181,6 +195,13 @@ namespace cloud.charging.open.NTSServer
         public Boolean              NTSKEOverSSH
             => ntskeOverSSHServed && SSHEnabled;
 
+        /// <summary>
+        /// Whether NTP over SSH is served now: switched on in the section, and
+        /// the node's SSH server running.
+        /// </summary>
+        public Boolean              NTPOverSSH
+            => ntpOverSSHServed && SSHEnabled;
+
         #endregion
 
         #region Constructor(s)
@@ -188,28 +209,6 @@ namespace cloud.charging.open.NTSServer
         /// <summary>
         /// One NTS server, with its web interface and its command line over SSH.
         /// </summary>
-        /// <param name="HTTPHostname">The address the web interface listens on; 127.0.0.1 by default.</param>
-        /// <param name="HTTPPort">The TCP port it listens on; <see cref="DefaultHTTPPort"/> by default.</param>
-        /// <param name="HTTPServer">An HTTP server to register within, or null to make one.</param>
-        /// <param name="BasePath">What everything of this node sits below; the root by default.</param>
-        /// <param name="HTTPRootPath">Where the JSON API sits; "/api" below <paramref name="BasePath"/> by default.</param>
-        /// <param name="ExtAPI">An HTTPExt API to sign in against, or null for one of this node's own.</param>
-        /// <param name="AccountsPath">The directory the accounts live in between starts.</param>
-        /// <param name="ConfigFile">Where the configuration lives between starts.</param>
-        /// <param name="DNSClient">How to resolve names, or null to make a client.</param>
-        /// <param name="NTSClient">Where the node reads the time for its own check, or null to make a client.</param>
-        /// <param name="Frontend">Where the web interface comes from, or null for the embedded bundle.</param>
-        /// <param name="CertificatesPath">The directory the node's certificate store lives in between starts.</param>
-        /// <param name="NTSServerPath">The directory the time server keeps its own secrets in; "ntsServer" beside the configuration file by default.</param>
-        /// <param name="Log">Where everything that happens is written, or null to make a log.</param>
-        /// <param name="LogToConsole">Whether the log is also written to the console.</param>
-        /// <param name="ConsoleLogLevel">How much of it reaches the console.</param>
-        /// <param name="LogPath">The directory the log files are written to, or null to write none.</param>
-        /// <param name="BridgeDebugLog">Whether what the libraries below write with DebugX is picked up.</param>
-        /// <param name="Clock">The clock handed out, or null to make one on the system clock.</param>
-        /// <param name="SSH">What the program says about the SSH server.</param>
-        /// <param name="Web">What the program says of HTTPS and of the reverse proxies in front.</param>
-        /// <param name="CommandLine">What the switches of this start say over the "ntsServer" section, or null for nothing.</param>
         public NTSServerNode(IPAddress?                                      HTTPHostname       = null,
                              IPPort?                                          HTTPPort           = null,
                              HTTPServer?                                      HTTPServer         = null,
@@ -291,19 +290,25 @@ namespace cloud.charging.open.NTSServer
 
             #endregion
 
-            #region The TLS identity NTS-KE shows
+            #region The TLS identity NTS-KE (and NTP over TLS) shows
 
             var identity = ChooseIdentity(out var identityNote);
 
-            this.Log.Info($"NTS-KE over TLS shows {identity.Subject} ({identity.Source}), valid until {identity.NotAfter:yyyy-MM-dd}, SHA-256 {identity.Fingerprint}." +
-                          (identityNote is not null ? $" {identityNote}" : ""),
-                          "ntsserver", "tls");
+            if (Settings.NTSKEOverTLS || Settings.NTPOverTLS.IsEnabled)
+            {
 
-            if (identity.IsSelfSigned)
-                this.Log.Notice($"The TLS identity of NTS-KE is self-signed: a client has to be told to trust it - by its fingerprint, or by the file '{Path.Combine(Directory, NTSKETLSIdentity.SelfSignedFileName)}' " +
-                                $"as a trusted certificate (chrony: ntstrustedcerts). A certificate of a PKI for the name clients reach this server by, imported as a TLS server identity " +
-                                $"(--import-certificate tlsServerIdentity=<file>) and not told to be for another listener, is shown instead.",
-                                "ntsserver", "tls");
+                this.Log.Info($"NTS-KE over TLS shows {identity.Subject} ({identity.Source}), valid until {identity.NotAfter:yyyy-MM-dd}, SHA-256 {identity.Fingerprint}" +
+                              (identity.Chain.Count > 0 ? $", with {identity.Chain.Count} intermediate certificate(s)" : "") + "." +
+                              (identityNote is not null ? $" {identityNote}" : ""),
+                              "ntsserver", "tls");
+
+                if (identity.IsSelfSigned)
+                    this.Log.Notice($"The TLS identity of NTS-KE is self-signed: a client has to be told to trust it - by its fingerprint, or by the file '{Path.Combine(Directory, NTSKETLSIdentity.SelfSignedFileName)}' " +
+                                    $"as a trusted certificate (chrony: ntstrustedcerts). A certificate of a PKI for the name clients reach this server by, imported as a TLS server identity " +
+                                    $"(--import-certificate tlsServerIdentity=<file>) and not told to be for another listener, is shown instead.",
+                                    "ntsserver", "tls");
+
+            }
 
             #endregion
 
@@ -321,18 +326,21 @@ namespace cloud.charging.open.NTSServer
                             this.DNSClient,
                             this.Log,
                             Path.Combine(Directory, TimeServerHost.MasterKeysFileName),
-                            Path.Combine(Directory, SigningKeys.FileName)
+                            Path.Combine(Directory, SigningKeys.FileName),
+                            ValidateNTPOverTLSClientCertificate
                         );
 
             #endregion
 
-            #region NTS-KE over SSH: the subsystem, and the machines let in for it
+            #region NTS-KE and NTP over SSH: the subsystems, and the machines let in for them
 
             this.SSHClients = new NTSClientSSHSignIns(
                                   Settings.SSHClients,
                                   NTSKE_SSH.SubsystemName,
                                   () => NTSKEOverSSH,
-                                  this.Clock
+                                  this.Clock,
+                                  org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName,
+                                  () => NTPOverSSH
                               );
 
             this.SSHClients.OnNotice += (level, message) => this.Log.Log(level, message, "ntsserver", "ssh", "auth");
@@ -341,6 +349,9 @@ namespace cloud.charging.open.NTSServer
 
             if (Settings.SSHEnabled)
                 ServeKeyExchangeOverSSH();
+
+            if (Settings.SSHNTP)
+                ServeTimeOverSSH();
 
             #endregion
 
@@ -376,15 +387,20 @@ namespace cloud.charging.open.NTSServer
 
                 var chosen = ChooseIdentity(out _);
 
-                if (chosen.Fingerprint == Host.Identity.Fingerprint)
+                if (chosen.Fingerprint == Host.Identity.Fingerprint &&
+                    chosen.Chain.Count == Host.Identity.Chain.Count)
+                {
                     return;
+                }
 
                 try
                 {
 
                     await Host.RenewIdentityAsync(chosen);
 
-                    this.Log.Notice($"NTS-KE over TLS shows {chosen.Subject} ({chosen.Source}) from now on, SHA-256 {chosen.Fingerprint}.", "ntsserver", "tls");
+                    this.Log.Notice($"NTS-KE over TLS shows {chosen.Subject} ({chosen.Source}) from now on, SHA-256 {chosen.Fingerprint}" +
+                                    (chosen.Chain.Count > 0 ? $", with {chosen.Chain.Count} intermediate certificate(s)" : "") + ".",
+                                    "ntsserver", "tls");
 
                 }
                 catch (Exception e)
@@ -427,9 +443,9 @@ namespace cloud.charging.open.NTSServer
         #region (private) ChooseIdentity(out Note)
 
         /// <summary>
-        /// The TLS identity of the store for NTS-KE - the newest that is usable,
-        /// has an elliptic curve key and can be handed to the TLS stack - or the
-        /// self-signed one kept beside the configuration file.
+        /// The TLS identity of the store for NTS-KE - the newest that is usable
+        /// and can be handed to the TLS stack, with its intermediate chain - or
+        /// the self-signed one kept beside the configuration file.
         /// </summary>
         private NTSKETLSIdentity ChooseIdentity(out String? Note)
 
@@ -451,24 +467,13 @@ namespace cloud.charging.open.NTSServer
                                                OrderByDescending(entry => entry.NotBefore))
             {
 
-                if (!Certificates.TryLoad(entry, out var certificate, out var loadError))
+                if (NTSKETLSIdentity.TryFromFile(Certificates.FullPath(entry), $"the store's '{entry.Label}'", out var fromStore, out var error))
                 {
-                    passedOver.Add($"'{entry.Label}': {loadError}");
-                    continue;
+                    Note = passedOver.Count > 0 ? $"Passed over: {String.Join("; ", passedOver)}." : null;
+                    return fromStore;
                 }
 
-                using (certificate)
-                {
-
-                    if (NTSKETLSIdentity.TryFrom(certificate, $"the store's '{entry.Label}'", out var fromStore, out var error))
-                    {
-                        Note = passedOver.Count > 0 ? $"Passed over: {String.Join("; ", passedOver)}." : null;
-                        return fromStore;
-                    }
-
-                    passedOver.Add($"'{entry.Label}': {error}");
-
-                }
+                passedOver.Add($"'{entry.Label}': {error}");
 
             }
 
@@ -496,7 +501,80 @@ namespace cloud.charging.open.NTSServer
 
         #endregion
 
-        #region (private) ServeKeyExchangeOverSSH() / StopServingKeyExchangeOverSSH()
+        #region (private) ValidateNTPOverTLSClientCertificate(...)
+
+        /// <summary>
+        /// Judges the client certificate shown on an NTP-over-TLS connection
+        /// against the node's active, valid <see cref="CertificateKind.ClientRoot"/>
+        /// certificates.
+        /// </summary>
+        private TLSValidationResult ValidateNTPOverTLSClientCertificate(Object             Sender,
+                                                                        X509Certificate2?  Certificate,
+                                                                        X509Chain?         Chain,
+                                                                        NornNTSServer      Server,
+                                                                        SslPolicyErrors    PolicyErrors)
+        {
+
+            if (Certificate is null)
+                return TLSValidationResult.Failed("The NTP-over-TLS client showed no certificate.");
+
+            foreach (var eku in Certificate.Extensions.OfType<X509EnhancedKeyUsageExtension>())
+            {
+                if (!eku.EnhancedKeyUsages.Cast<System.Security.Cryptography.Oid>().Any(oid => oid.Value == "1.3.6.1.5.5.7.3.2"))
+                {
+                    Log.Notice($"An NTP-over-TLS client presenting '{Certificate.Subject}' was turned away: its certificate's Extended Key Usage is not for TLS client authentication.",
+                               "ntsserver", "tls", "auth");
+                    return TLSValidationResult.Failed("The client certificate's Extended Key Usage does not allow TLS client authentication.");
+                }
+            }
+
+            var clientRoots = Certificates.UsableCertificates(CertificateKind.ClientRoot);
+
+            try
+            {
+
+                if (clientRoots.Count == 0)
+                {
+                    Log.Warning("An NTP-over-TLS client was turned away because the certificate store holds no active, valid clientRoot certificate.",
+                                "ntsserver", "tls", "auth");
+                    return TLSValidationResult.Failed("The certificate store holds no active, valid clientRoot certificate.");
+                }
+
+                using var customChain = new X509Chain();
+
+                customChain.ChainPolicy.TrustMode               = X509ChainTrustMode.CustomRootTrust;
+                customChain.ChainPolicy.RevocationMode          = X509RevocationMode.NoCheck;
+                customChain.ChainPolicy.VerificationTime        = Clock.GetUtcNow().UtcDateTime;
+                customChain.ChainPolicy.VerificationTimeIgnored = false;
+
+                foreach (var root in clientRoots)
+                    customChain.ChainPolicy.CustomTrustStore.Add(root);
+
+                if (Chain is not null)
+                    customChain.ChainPolicy.ExtraStore.AddRange(Chain.ChainPolicy.ExtraStore);
+
+                if (customChain.Build(Certificate))
+                    return TLSValidationResult.Success();
+
+                var why = String.Join(", ", customChain.ChainStatus.Select(status => status.StatusInformation.Trim()).Where(info => info.Length > 0));
+
+                Log.Notice($"An NTP-over-TLS client presenting '{Certificate.Subject}' was turned away: {why}",
+                           "ntsserver", "tls", "auth");
+
+                return TLSValidationResult.Failed(why.Length > 0 ? why : "The client certificate does not chain to any trusted clientRoot.");
+
+            }
+            finally
+            {
+                foreach (var root in clientRoots)
+                    root.Dispose();
+            }
+
+        }
+
+        #endregion
+
+        #region (private) ServeKeyExchangeOverSSH() / ServeTimeOverSSH()
 
         /// <summary>
         /// NTS-KE on the node's SSH server, answered by whichever Norn server
@@ -504,11 +582,10 @@ namespace cloud.charging.open.NTSServer
         /// </summary>
         /// <remarks>
         /// Not the node's ServeNTSKEOverSSH(Server), which hands every session to
-        /// the one Norn server it was given: this one is made anew where the
-        /// description of its clock changes, and a subsystem bound to the first
-        /// would answer with the cookies of a server that is gone. The host hands
-        /// every session to the one running at the time - and to nobody while
-        /// none runs. Everything else is as the node does it, the label included.
+        /// the one Norn server it was given: this one is made anew where its
+        /// ports, address or settings change, and a subsystem bound to the first
+        /// would answer with a server that is gone. The host hands every session
+        /// to the one running at the time - and to nobody while none runs.
         /// </remarks>
         private void ServeKeyExchangeOverSSH()
         {
@@ -539,6 +616,39 @@ namespace cloud.charging.open.NTSServer
 
         }
 
+        /// <summary>
+        /// NTP itself on the node's SSH server (subsystem "ntp@open.charging.cloud"),
+        /// answered by whichever Norn server answers now.
+        /// </summary>
+        private void ServeTimeOverSSH()
+        {
+
+            if (ntpOverSSHServed)
+                return;
+
+            AddSSHSubsystem(new SSHSubsystem(
+                                org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName,
+                                NTPOverSSHLabel,
+                                Host.ServeNTPOverSSHAsync,
+                                Permission.Run(NTSServerAccess.KeyExchange)
+                            ));
+
+            ntpOverSSHServed = true;
+
+        }
+
+        private void StopServingTimeOverSSH()
+        {
+
+            if (!ntpOverSSHServed)
+                return;
+
+            ntpOverSSHServed = false;
+
+            RemoveSSHSubsystem(org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName);
+
+        }
+
         #endregion
 
 
@@ -557,8 +667,13 @@ namespace cloud.charging.open.NTSServer
             // --systemd-socket writes them -, taken now and said once: every
             // server made answers on them, in upstream mode only once the
             // upstream servers gave a time.
-            HandedOverSocketsFor(Host.Settings.NTPPort,   SocketType.Dgram,  "NTP");
-            HandedOverSocketsFor(Host.Settings.NTSKEPort, SocketType.Stream, "NTS-KE over TLS");
+            HandedOverSocketsFor(Host.Settings.NTPPort, SocketType.Dgram, "NTP");
+
+            if (Host.Settings.NTSKEOverTLS)
+                HandedOverSocketsFor(Host.Settings.NTSKEPort, SocketType.Stream, "NTS-KE over TLS");
+
+            if (Host.Settings.NTPOverTLS.Port is IPPort ntpOverTLSPort)
+                HandedOverSocketsFor(ntpOverTLSPort, SocketType.Stream, "NTP over TLS");
 
             Host.HandedOverSockets = (port, socketType) => [ .. HandedOverSockets.AllFor(port, socketType).Select(handedOver => handedOver.Socket) ];
 
@@ -578,12 +693,17 @@ namespace cloud.charging.open.NTSServer
 
             Log.Info($"The JSON API of the time server is at {APIURL}v1/ntsServer", "web", "http");
 
-            if (Settings.SSHEnabled)
+            if (Settings.SSHEnabled || Settings.SSHNTP)
             {
                 if (SSHEnabled)
                 {
 
-                    Log.Notice($"NTS-KE is served over SSH as well: {SSHURL}, subsystem {NTSKE_SSH.SubsystemName}, host key {SSHHostKey ?? "not known yet"} " +
+                    var offered = String.Join(" and ", new[] {
+                                      Settings.SSHEnabled ? $"NTS-KE (subsystem {NTSKE_SSH.SubsystemName})" : null,
+                                      Settings.SSHNTP     ? $"NTP (subsystem {org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName})" : null
+                                  }.Where(text => text is not null));
+
+                    Log.Notice($"{offered} served over SSH: {SSHURL}, host key {SSHHostKey ?? "not known yet"} " +
                                $"({SSHClients.Clients.Count(client => client.Enabled && client.Keys.Count > 0)} NTS client(s) with a key, and every account allowed to run '{NTSServerAccess.KeyExchange}').",
                                "ntsserver", "ssh");
 
@@ -593,13 +713,13 @@ namespace cloud.charging.open.NTSServer
                     // key exchange over SSH would reach nobody but this machine.
                     if (SSHURL is String sshURL &&
                         (sshURL.Contains("127.0.0.1") || sshURL.Contains("[::1]") || sshURL.Contains("localhost")))
-                        Log.Notice("NTS-KE over SSH reaches this machine only: the SSH server listens where the web interface does, on the loopback address. " +
-                                   "Start with --any to offer it in the network.",
+                        Log.Notice("The SSH subsystems reach this machine only: the SSH server listens where the web interface does, on the loopback address. " +
+                                   "Start with --any to offer them in the network.",
                                    "ntsserver", "ssh");
 
                 }
                 else
-                    Log.Warning("NTS-KE over SSH is switched on, but the SSH server of this node is off - so nobody can reach it. Switch SSH on in the \"ssh\" section, or leave out --no-ssh.",
+                    Log.Warning("NTS-KE / NTP over SSH is switched on, but the SSH server of this node is off - so nobody can reach it. Switch SSH on in the \"ssh\" section, or leave out --no-ssh.",
                                 "ntsserver", "ssh");
             }
 
@@ -659,7 +779,7 @@ namespace cloud.charging.open.NTSServer
 
         #endregion
 
-        #region TrySetSSHEnabled(Enabled, out Error)
+        #region TrySetSSHEnabled(Enabled, out Error) / TrySetSSHNTP(Enabled, out Error)
 
         /// <summary>
         /// Serve NTS-KE over SSH from now on, or not - kept in the "ssh" of the
@@ -683,7 +803,39 @@ namespace cloud.charging.open.NTSServer
             else
                 StopServingKeyExchangeOverSSH();
 
+            RecheckSSHSessions();
+
             Log.Notice($"NTS-KE over SSH is switched {(Enabled ? "on" : "off")}.", "ntsserver", "ssh");
+
+            return true;
+
+        }
+
+        /// <summary>
+        /// Serve NTP over SSH (subsystem "ntp@open.charging.cloud") from now on,
+        /// or not - kept in the "ssh" of the "ntsServer" section.
+        /// </summary>
+        public Boolean TrySetSSHNTP(Boolean                           Enabled,
+                                    [NotNullWhen(false)] out String?  Error)
+        {
+
+            var updated = Settings with { SSHNTP = Enabled };
+
+            if (!ConfigFile.TryMergeSection(TimeServerSettings.SectionName,
+                                            new JObject(new JProperty("ssh", updated.SSHToJSON())),
+                                            out Error))
+                return false;
+
+            Settings = updated;
+
+            if (Enabled)
+                ServeTimeOverSSH();
+            else
+                StopServingTimeOverSSH();
+
+            RecheckSSHSessions();
+
+            Log.Notice($"NTP over SSH is switched {(Enabled ? "on" : "off")}.", "ntsserver", "ssh");
 
             return true;
 
@@ -695,32 +847,17 @@ namespace cloud.charging.open.NTSServer
 
         /// <summary>
         /// Change the time server's own settings while it runs - what it listens
-        /// on, the names it goes by, where its time comes from and how - in
-        /// effect at once, and kept in the "ntsServer" section.
+        /// on, which protocols it offers, the names it goes by, where its time
+        /// comes from and how - in effect at once, and kept in the "ntsServer"
+        /// section.
         /// </summary>
-        /// <remarks>
-        /// <para>
-        /// The changes are the section as the settings say it, or any part of
-        /// it: what they leave out stays as it is, and a null is the default.
-        /// "ssh" is not among them - NTS-KE over SSH has its own route.
-        /// </para>
-        /// <para>
-        /// Put into effect first and written afterwards, and only what changed:
-        /// a port somebody else has refuses the change with nothing changed, the
-        /// server that answered still answering - and what a switch of this
-        /// start said, and was not changed now, never ends up in the file, as
-        /// the switches promise.
-        /// </para>
-        /// </remarks>
-        /// <param name="Changes">What changes.</param>
-        /// <param name="By">Who changes it, for the log.</param>
         public async Task<TimeServerSettingsChange> ChangeSettingsAsync(JObject  Changes,
                                                                         String   By)
         {
 
             if (Changes.ContainsKey("ssh"))
                 return new TimeServerSettingsChange(Settings, [], [],
-                           Refused: "NTS-KE over SSH and the NTS clients are changed by PUT v1/ntsServer/ssh, not here.");
+                           Refused: "NTS-KE and NTP over SSH and the NTS clients are changed by PUT v1/ntsServer/ssh, not here.");
 
             await settingsGate.WaitAsync();
 
@@ -730,27 +867,17 @@ namespace cloud.charging.open.NTSServer
                 var before  = Settings;
                 var merged  = before.ToJSON();
 
+                // Verify unknown keys in Changes before merging, so a typo in a
+                // nested object of Changes is caught immediately.
+                var preview = new JObject();
+                preview.Merge(Changes);
+
                 merged.Merge(Changes, new JsonMergeSettings {
                                           MergeArrayHandling      = MergeArrayHandling.Replace,
                                           MergeNullValueHandling  = MergeNullValueHandling.Merge
                                       });
 
-                TimeServerSettings? requested;
-                String?             invalid;
-
-                // A number where the file reads one is read as one, and text in
-                // its place throws rather than being refused.
-                try
-                {
-                    TimeServerSettings.TryParse(merged, out requested, out invalid);
-                }
-                catch (Exception e) when (e is FormatException or InvalidCastException or OverflowException or ArgumentException)
-                {
-                    requested = null;
-                    invalid   = $"A value of the \"{TimeServerSettings.SectionName}\" section is not of its kind: {e.Message}";
-                }
-
-                if (requested is null)
+                if (!TimeServerSettings.TryParse(merged, out var requested, out var invalid))
                     return new TimeServerSettingsChange(before, [], [], Refused: invalid ?? "These are no settings of the time server.");
 
                 var changed = TimeServerSettings.Differences(before, requested);
@@ -773,11 +900,12 @@ namespace cloud.charging.open.NTSServer
                     notes.Add($"\"{key}\" is set otherwise by a switch this program was started with: what was saved now is in effect now, " +
                               $"and at a start with the same switch the switch is again.");
 
-                // NTS-KE over SSH changed in the meantime is kept.
+                // SSH settings changed in the meantime are kept.
                 var now     = Settings;
 
                 Settings    = requested with {
                                   SSHEnabled  = now.SSHEnabled,
+                                  SSHNTP      = now.SSHNTP,
                                   SSHClients  = now.SSHClients
                               };
 
@@ -813,29 +941,34 @@ namespace cloud.charging.open.NTSServer
         /// first: null where they took, why not otherwise - and then nothing
         /// has changed.
         /// </summary>
-        /// <remarks>
-        /// What can be refused - a port - comes first, while nothing else has
-        /// changed yet; nothing after it can fail. What local and upstream mode
-        /// are told is asked of the keys that changed, not of the records: a
-        /// default the file leaves out and the same value written out are the
-        /// same setting, and two records apart.
-        /// </remarks>
         private async Task<String?> ApplyAsync(TimeServerSettings     From,
                                                TimeServerSettings     To,
                                                IReadOnlyList<String>  Changed,
                                                List<String>           Notes)
         {
 
-            var localChanged     = Changed.Any(key => key.StartsWith("local.",    StringComparison.Ordinal));
-            var upstreamChanged  = Changed.Any(key => key.StartsWith("upstream.", StringComparison.Ordinal));
+            var localChanged        = Changed.Any(key => key.StartsWith("local.",       StringComparison.Ordinal));
+            var upstreamChanged     = Changed.Any(key => key.StartsWith("upstream.",    StringComparison.Ordinal));
+            var rateLimiterChanged  = Changed.Any(key => key.StartsWith("rateLimiter.", StringComparison.Ordinal));
+            var accessChanged       = Changed.Any(key => key.StartsWith("access.",      StringComparison.Ordinal));
+            var ntpOverTLSChanged   = Changed.Any(key => key.StartsWith("ntpOverTLS.",  StringComparison.Ordinal));
 
             #region What is listened on, and what the key exchange names
 
-            var portsChanged = From.NTSKEPort != To.NTSKEPort || From.NTPPort != To.NTPPort;
+            var portsChanged = From.NTSKEPort        != To.NTSKEPort ||
+                               From.NTPPort          != To.NTPPort   ||
+                               From.NTPOverTLS.Port  != To.NTPOverTLS.Port;
 
             if (portsChanged                                                                      ||
+                From.NTSKEOverTLS    != To.NTSKEOverTLS                                           ||
+                From.PlainNTP        != To.PlainNTP                                               ||
+                From.NTPv5           != To.NTPv5                                                  ||
+                From.InterleavedMode != To.InterleavedMode                                        ||
                 TimeServerSettings.TextOf(From.Listen) != TimeServerSettings.TextOf(To.Listen)    ||
-                From.RateLimit != To.RateLimit                                                    ||
+                From.RateLimit       != To.RateLimit                                              ||
+                (To.RateLimit && rateLimiterChanged)                                              ||
+                accessChanged                                                                     ||
+                ntpOverTLSChanged                                                                 ||
                 TimeServerHost.AdvertisedNTPOf(From)?.ToString() != TimeServerHost.AdvertisedNTPOf(To)?.ToString())
             {
 
@@ -843,8 +976,11 @@ namespace cloud.charging.open.NTSServer
                     return problem;
 
                 if (portsChanged)
-                    Notes.Add($"Clients are to be told the port{(From.NTSKEPort != To.NTSKEPort && From.NTPPort != To.NTPPort ? "s" : "")}: " +
-                              $"NTS-KE on TCP {To.NTSKEPort}, NTP on UDP {To.NTPPort}.");
+                    Notes.Add("Clients are to be told the port" +
+                              (new[] { From.NTSKEPort != To.NTSKEPort, From.NTPPort != To.NTPPort, From.NTPOverTLS.Port != To.NTPOverTLS.Port }.Count(x => x) > 1 ? "s" : "") + ": " +
+                              (To.NTSKEOverTLS ? $"NTS-KE on TCP {To.NTSKEPort}, " : "") +
+                              $"NTP on UDP {To.NTPPort}" +
+                              (To.NTPOverTLS.Port is IPPort tlsPort ? $", NTP over TLS on TCP {tlsPort}" : "") + ".");
 
             }
 
@@ -905,10 +1041,6 @@ namespace cloud.charging.open.NTSServer
 
                 await Host.StartAsync(ClockDescription.Local(To.Local));
 
-                // The server answers on, described as the clock of this machine
-                // now: its reference timestamp is when it began to hand that out,
-                // as for a server started in local mode, not the last round of
-                // the upstream servers.
                 Host.MarkSynchronized(Clock.GetUtcNow());
 
                 Notes.Add(String.Create(CultureInfo.InvariantCulture,
@@ -940,8 +1072,8 @@ namespace cloud.charging.open.NTSServer
 
         /// <summary>
         /// What keeps the clock to the upstream servers, wired to the time
-        /// server: answering once they gave a time, made anew where the clock
-        /// is described anew, and answering no more after the holdover.
+        /// server: answering once they gave a time, described anew where the
+        /// clock's description changes, and answering no more after the holdover.
         /// </summary>
         private UpstreamDiscipline Following(UpstreamSettings Settings)
         {
@@ -1019,6 +1151,9 @@ namespace cloud.charging.open.NTSServer
                 else
                     into[name] = values[key].DeepClone();
 
+                if (dot > 0 && into.Count == 0)
+                    section.Remove(key[..dot]);
+
             }
 
             if (!TimeServerSettings.TryParse(section, out var inFile, out var invalid))
@@ -1058,25 +1193,45 @@ namespace cloud.charging.open.NTSServer
                        new JProperty("generations",   Host.Generations),
                        new JProperty("listen",        TimeServerSettings.TextOf(Settings.Listen)),
                        new JProperty("ntsKE",         new JObject(
+                           new JProperty("enabled",       Settings.NTSKEOverTLS),
                            new JProperty("port",          Settings.NTSKEPort.ToUInt16()),
                            new JProperty("tls",           new JObject(
-                               new JProperty("subject",       Host.Identity.Subject),
-                               new JProperty("names",         new JArray(Host.Identity.Names)),
-                               new JProperty("fingerprint",   Host.Identity.Fingerprint),
-                               new JProperty("notAfter",      Host.Identity.NotAfter.ToString("o")),
-                               new JProperty("source",        Host.Identity.Source),
-                               new JProperty("selfSigned",    Host.Identity.IsSelfSigned),
-                               new JProperty("pem",           Host.Identity.CertificatePEM)
+                               new JProperty("subject",        Host.Identity.Subject),
+                               new JProperty("names",          new JArray(Host.Identity.Names)),
+                               new JProperty("fingerprint",    Host.Identity.Fingerprint),
+                               new JProperty("notAfter",       Host.Identity.NotAfter.ToString("o")),
+                               new JProperty("source",         Host.Identity.Source),
+                               new JProperty("selfSigned",     Host.Identity.IsSelfSigned),
+                               new JProperty("intermediates",  Host.Identity.Chain.Count),
+                               new JProperty("pem",            Host.Identity.CertificatePEM)
                            ))
                        )),
                        new JProperty("ntp",           new JObject(
-                           new JProperty("port",          Settings.NTPPort.ToUInt16()),
-                           new JProperty("advertised",    Host.AdvertisedNTP?.ToString())
+                           new JProperty("port",             Settings.NTPPort.ToUInt16()),
+                           new JProperty("advertised",       Host.AdvertisedNTP?.ToString()),
+                           new JProperty("plainNTP",         Settings.PlainNTP),
+                           new JProperty("ntpv5",            Settings.NTPv5),
+                           new JProperty("interleavedMode",  TimeServerSettings.TextOf(Settings.InterleavedMode))
+                       )),
+                       new JProperty("ntpOverTLS",    new JObject(
+                           new JProperty("enabled",             Settings.NTPOverTLS.IsEnabled),
+                           new JProperty("port",                Settings.NTPOverTLS.Port?.ToUInt16()),
+                           new JProperty("clientCertificates",  Settings.NTPOverTLS.ClientCertificates),
+                           new JProperty("idleTimeoutSeconds",  Settings.NTPOverTLS.EffectiveIdleTimeout.TotalSeconds)
+                       )),
+                       new JProperty("rateLimit",     Settings.RateLimit),
+                       new JProperty("access",        new JObject(
+                           new JProperty("everyone",  Settings.Access.IsEveryone),
+                           new JProperty("allow",     new JArray(Settings.Access.Allow.Select(network => network.ToString()))),
+                           new JProperty("deny",      new JArray(Settings.Access.Deny. Select(network => network.ToString())))
                        )),
                        new JProperty("ssh",           new JObject(
                            new JProperty("enabled",       Settings.SSHEnabled),
                            new JProperty("served",        NTSKEOverSSH),
                            new JProperty("subsystem",     NTSKE_SSH.SubsystemName),
+                           new JProperty("ntp",           Settings.SSHNTP),
+                           new JProperty("ntpServed",     NTPOverSSH),
+                           new JProperty("ntpSubsystem",  org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName),
                            new JProperty("url",           SSHURL),
                            new JProperty("hostKey",       SSHHostKey),
                            new JProperty("clients",       new JArray(SSHClients.Clients.Select(client => new JObject(
@@ -1109,29 +1264,30 @@ namespace cloud.charging.open.NTSServer
         #region SSHJSON()
 
         /// <summary>
-        /// NTS-KE over SSH as the NTS clients page shows it: whether it is
-        /// switched on and served, where a client reaches it and what host key
-        /// it holds the server to - and the NTS clients, each key with what it
-        /// is: its algorithm, its fingerprint, its comment and its options,
-        /// beside the line it was given as, which is what is sent back; and
-        /// each client with what it made of NTS-KE over SSH since the start,
-        /// as the accounts that made key exchanges are.
+        /// NTS-KE and NTP over SSH as the NTS clients page shows them: whether
+        /// each is switched on and served, where a client reaches them and what
+        /// host key it holds the server to - and the NTS clients, each key with
+        /// what it is, and each client with what it made of NTS-KE over SSH
+        /// since the start, as the accounts that made key exchanges are.
         /// </summary>
         public JObject SSHJSON()
 
             => new (
-                   new JProperty("enabled",    Settings.SSHEnabled),
-                   new JProperty("served",     NTSKEOverSSH),
-                   new JProperty("subsystem",  NTSKE_SSH.SubsystemName),
-                   new JProperty("url",        SSHURL),
-                   new JProperty("hostKey",    SSHHostKey),
-                   new JProperty("clients",    new JArray(Settings.SSHClients.Select(client => new JObject(
-                       new JProperty("name",       client.Name),
-                       new JProperty("enabled",    client.Enabled),
-                       new JProperty("keys",       new JArray(client.Keys.Select(KeyJSON))),
-                       new JProperty("activity",   ActivityJSON(client.Name))
+                   new JProperty("enabled",       Settings.SSHEnabled),
+                   new JProperty("served",        NTSKEOverSSH),
+                   new JProperty("subsystem",     NTSKE_SSH.SubsystemName),
+                   new JProperty("ntp",           Settings.SSHNTP),
+                   new JProperty("ntpServed",     NTPOverSSH),
+                   new JProperty("ntpSubsystem",  org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName),
+                   new JProperty("url",           SSHURL),
+                   new JProperty("hostKey",       SSHHostKey),
+                   new JProperty("clients",       new JArray(Settings.SSHClients.Select(client => new JObject(
+                       new JProperty("name",          client.Name),
+                       new JProperty("enabled",       client.Enabled),
+                       new JProperty("keys",          new JArray(client.Keys.Select(KeyJSON))),
+                       new JProperty("activity",      ActivityJSON(client.Name))
                    )))),
-                   new JProperty("accounts",   AccountsJSON())
+                   new JProperty("accounts",      AccountsJSON())
                );
 
         /// <summary>
@@ -1216,8 +1372,6 @@ namespace cloud.charging.open.NTSServer
         private static JObject KeyJSON(String Line)
         {
 
-            // Every line was parsed before it was taken in; one that does not
-            // parse now is said as it stands, with nothing made up about it.
             if (!TimeServerSettings.IsAuthorizedKeyLine(Line, out _) ||
                 !org.GraphDefined.Vanaheimr.Hermod.SSH.AuthorizedKeysFile.TryParseLine(Line, out var key) ||
                 key is null)
@@ -1226,12 +1380,12 @@ namespace cloud.charging.open.NTSServer
             }
 
             return new JObject(
-                       new JProperty("line",         Line),
-                       new JProperty("algorithm",    key.PublicKey.Algorithm),
-                       new JProperty("fingerprint",  key.PublicKey.Sha256Fingerprint),
-                       new JProperty("comment",      key.PublicKey.Comment.Length > 0 ? key.PublicKey.Comment : null),
-                       new JProperty("notAfter",     key.NotAfter?.ToString("o")),
-                       new JProperty("options",      new JArray(key.Options)),
+                       new JProperty("line",           Line),
+                       new JProperty("algorithm",      key.PublicKey.Algorithm),
+                       new JProperty("fingerprint",    key.PublicKey.Sha256Fingerprint),
+                       new JProperty("comment",        key.PublicKey.Comment.Length > 0 ? key.PublicKey.Comment : null),
+                       new JProperty("notAfter",       key.NotAfter?.ToString("o")),
+                       new JProperty("options",        new JArray(key.Options)),
                        new JProperty("certAuthority",  key.IsCertAuthority),
                        new JProperty("principals",     key.Principals.Count > 0 ? new JArray(key.Principals) : null)
                    );

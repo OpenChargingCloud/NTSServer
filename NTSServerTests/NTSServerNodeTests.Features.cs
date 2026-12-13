@@ -1,0 +1,557 @@
+/*
+ * Copyright (c) 2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of NTSServer <https://github.com/OpenChargingCloud/NTSServer>
+ *
+ * Licensed under the Affero GPL license, Version 3.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.gnu.org/licenses/agpl.html
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#region Usings
+
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+
+using Newtonsoft.Json.Linq;
+
+using Org.BouncyCastle.Asn1;
+using Org.BouncyCastle.Asn1.X509;
+using Org.BouncyCastle.Crypto;
+using Org.BouncyCastle.Crypto.Generators;
+using Org.BouncyCastle.Crypto.Operators;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Math;
+using Org.BouncyCastle.OpenSsl;
+using Org.BouncyCastle.Security;
+using Org.BouncyCastle.X509;
+
+using org.GraphDefined.Vanaheimr.Hermod;
+using org.GraphDefined.Vanaheimr.Hermod.DNS;
+using org.GraphDefined.Vanaheimr.Hermod.SSH;
+using org.GraphDefined.Vanaheimr.Norn.NTPv5;
+using org.GraphDefined.Vanaheimr.Norn.NTPOverTLS;
+using org.GraphDefined.Vanaheimr.Norn.NTS;
+
+using cloud.charging.open.protocols.WWCP.Node;
+using cloud.charging.open.protocols.WWCP.Node.Certificates;
+using cloud.charging.open.protocols.WWCP.Node.TestKit;
+
+using BCX509Certificate = Org.BouncyCastle.X509.X509Certificate;
+
+#endregion
+
+namespace cloud.charging.open.NTSServer.Tests
+{
+
+    /// <summary>
+    /// Full TLS certificate chains and private key algorithms (ECDSA, RSA,
+    /// Ed25519), atomic self-signed identity files, NTS-only mode, NTPv5,
+    /// SSH-only NTS-KE, NTP over SSH, NTP over TLS (with and without mTLS),
+    /// network access lists, and preservation of all 32 server metrics.
+    /// </summary>
+    public partial class NTSServerNodeTests
+    {
+
+        #region (private static) BouncyCastle PKI helpers
+
+        private static (BCX509Certificate Certificate, AsymmetricKeyParameter PrivateKey, String PEM)
+            MakeCA(String CommonName, (BCX509Certificate Certificate, AsymmetricKeyParameter PrivateKey)? Issuer = null)
+        {
+
+            var generator = new ECKeyPairGenerator();
+            generator.Init(new KeyGenerationParameters(new SecureRandom(), 256));
+            var keyPair   = generator.GenerateKeyPair();
+
+            var subject   = new X509Name($"CN={CommonName}");
+            var issuer    = Issuer?.Certificate.SubjectDN ?? subject;
+            var signerKey = Issuer?.PrivateKey            ?? keyPair.Private;
+
+            var certGen   = new X509V3CertificateGenerator();
+            certGen.SetSerialNumber(new BigInteger(128, new SecureRandom()).Abs().Add(BigInteger.One));
+            certGen.SetIssuerDN(issuer);
+            certGen.SetSubjectDN(subject);
+            certGen.SetNotBefore(DateTime.UtcNow.AddMinutes(-5));
+            certGen.SetNotAfter (DateTime.UtcNow.AddDays(30));
+            certGen.SetPublicKey(keyPair.Public);
+            certGen.AddExtension(X509Extensions.BasicConstraints, true, new BasicConstraints(true));
+            certGen.AddExtension(X509Extensions.KeyUsage,         true, new KeyUsage(KeyUsage.KeyCertSign | KeyUsage.CrlSign));
+
+            var cert = certGen.Generate(new Asn1SignatureFactory("SHA256WITHECDSA", signerKey));
+
+            return (cert, keyPair.Private, ToPEM(cert, keyPair.Private));
+
+        }
+
+        private static (BCX509Certificate Certificate, AsymmetricKeyParameter PrivateKey, String PEM)
+            MakeLeaf(String                  CommonName,
+                     BCX509Certificate       IssuerCertificate,
+                     AsymmetricKeyParameter  IssuerKey,
+                     String                  Algorithm  = "ECDSA",
+                     Boolean                 ClientAuth = false)
+        {
+
+            AsymmetricCipherKeyPair keyPair;
+            String signatureAlgorithm;
+
+            switch (Algorithm)
+            {
+
+                case "RSA":
+                {
+                    var rsa = new RsaKeyPairGenerator();
+                    rsa.Init(new KeyGenerationParameters(new SecureRandom(), 2048));
+                    keyPair            = rsa.GenerateKeyPair();
+                    signatureAlgorithm = "SHA256WITHECDSA"; // issuer is ECDSA CA
+                    break;
+                }
+
+                case "Ed25519":
+                {
+                    var ed = new Ed25519KeyPairGenerator();
+                    ed.Init(new Ed25519KeyGenerationParameters(new SecureRandom()));
+                    keyPair            = ed.GenerateKeyPair();
+                    signatureAlgorithm = "SHA256WITHECDSA"; // issuer is ECDSA CA
+                    break;
+                }
+
+                default:
+                {
+                    var ec = new ECKeyPairGenerator();
+                    ec.Init(new KeyGenerationParameters(new SecureRandom(), 256));
+                    keyPair            = ec.GenerateKeyPair();
+                    signatureAlgorithm = "SHA256WITHECDSA";
+                    break;
+                }
+
+            }
+
+            var certGen = new X509V3CertificateGenerator();
+            certGen.SetSerialNumber(new BigInteger(128, new SecureRandom()).Abs().Add(BigInteger.One));
+            certGen.SetIssuerDN(IssuerCertificate.SubjectDN);
+            certGen.SetSubjectDN(new X509Name($"CN={CommonName}"));
+            certGen.SetNotBefore(DateTime.UtcNow.AddMinutes(-5));
+            certGen.SetNotAfter (DateTime.UtcNow.AddDays(10));
+            certGen.SetPublicKey(keyPair.Public);
+            certGen.AddExtension(X509Extensions.BasicConstraints, false, new BasicConstraints(false));
+            certGen.AddExtension(X509Extensions.KeyUsage,         true,  new KeyUsage(KeyUsage.DigitalSignature));
+            certGen.AddExtension(X509Extensions.ExtendedKeyUsage, false, new ExtendedKeyUsage(ClientAuth ? KeyPurposeID.id_kp_clientAuth : KeyPurposeID.id_kp_serverAuth));
+            certGen.AddExtension(X509Extensions.SubjectAlternativeName, false,
+                                 new GeneralNames([
+                                     new GeneralName(GeneralName.DnsName, CommonName),
+                                     new GeneralName(GeneralName.IPAddress, "127.0.0.1")
+                                 ]));
+
+            var cert = certGen.Generate(new Asn1SignatureFactory(signatureAlgorithm, IssuerKey));
+
+            return (cert, keyPair.Private, ToPEM(cert, keyPair.Private));
+
+        }
+
+        private static String ToPEM(params Object[] Objects)
+        {
+
+            using var writer = new StringWriter();
+            var pemWriter    = new PemWriter(writer);
+
+            foreach (var item in Objects)
+                pemWriter.WriteObject(item);
+
+            pemWriter.Writer.Flush();
+            return writer.ToString();
+
+        }
+
+        #endregion
+
+
+        #region TLSIdentity_SupportsIntermediateChain_AndMultipleKeyAlgorithms()
+
+        [Test]
+        public async Task TLSIdentity_SupportsIntermediateChain_AndMultipleKeyAlgorithms()
+        {
+
+            var tempDir = Path.Combine(Path.GetTempPath(), "NTSIdentityTests-" + Guid.NewGuid().ToString("N")[..10]);
+            Directory.CreateDirectory(tempDir);
+            directories.Add(tempDir);
+
+            // 1. Atomic self-signed PEM creation leaves no .next file behind.
+            var selfSignedPem = Path.Combine(tempDir, NTSKETLSIdentity.SelfSignedFileName);
+            var selfSigned    = NTSKETLSIdentity.SelfSigned(tempDir, [ "time.lan" ], TimeProvider.System, out var madeNote);
+
+            Assert.That(File.Exists(selfSignedPem),           Is.True);
+            Assert.That(File.Exists(selfSignedPem + ".next"), Is.False);
+            Assert.That(selfSigned.IsSelfSigned,              Is.True);
+            Assert.That(madeNote,                             Is.Not.Null);
+
+            if (!OperatingSystem.IsWindows())
+                Assert.That(File.GetUnixFileMode(selfSignedPem), Is.EqualTo(UnixFileMode.UserRead | UnixFileMode.UserWrite));
+
+            // 2. RSA-2048 and Ed25519 leaf identities with an intermediate CA chain.
+            var root         = MakeCA("Test Root CA");
+            var intermediate = MakeCA("Test Intermediate CA", (root.Certificate, root.PrivateKey));
+            var rsaLeaf      = MakeLeaf("localhost", intermediate.Certificate, intermediate.PrivateKey, "RSA");
+            var edLeaf       = MakeLeaf("localhost", intermediate.Certificate, intermediate.PrivateKey, "Ed25519");
+
+            var rsaPemPath   = Path.Combine(tempDir, "rsa-chain.pem");
+            File.WriteAllText(rsaPemPath, ToPEM(rsaLeaf.Certificate, intermediate.Certificate, rsaLeaf.PrivateKey));
+
+            Assert.That(NTSKETLSIdentity.TryFromFile(rsaPemPath, "rsa test", out var rsaIdentity, out var rsaError), Is.True, rsaError);
+            Assert.That(rsaIdentity!.Chain, Has.Count.EqualTo(1));
+            Assert.That(rsaIdentity.Chain[0].SubjectDN.ToString(), Does.Contain("Test Intermediate CA"));
+
+            var edPemPath    = Path.Combine(tempDir, "ed25519-chain.pem");
+            File.WriteAllText(edPemPath, ToPEM(edLeaf.Certificate, intermediate.Certificate, edLeaf.PrivateKey));
+
+            Assert.That(NTSKETLSIdentity.TryFromFile(edPemPath, "ed25519 test", out var edIdentity, out var edError), Is.True, edError);
+            Assert.That(edIdentity!.Chain, Has.Count.EqualTo(1));
+
+            // 3. End-to-end TLS 1.3 handshake where the server presents Leaf + Intermediate CA
+            //    and the client trusts ONLY the Root CA.
+            var ecLeaf       = MakeLeaf("localhost", intermediate.Certificate, intermediate.PrivateKey, "ECDSA");
+            var chainPemBytes = Encoding.UTF8.GetBytes(ToPEM(ecLeaf.Certificate, intermediate.Certificate, ecLeaf.PrivateKey));
+
+            var node = await Started(BeforeStart: created => {
+                Assert.That(created.Certificates.Import(chainPemBytes,
+                                                        CertificateKind.TLSServerIdentity,
+                                                        Password:  null,
+                                                        Label:     "chained",
+                                                        Usages:    [ NTSServerNode.NTSKEListener ],
+                                                        out var entry,
+                                                        out var importError),
+                            Is.True, importError);
+                Assert.That(entry, Is.Not.Null);
+            });
+
+            // Trigger reload so ChooseIdentity picks up the imported store entry.
+            await node.ChangeSettingsAsync(new JObject(new JProperty("rateLimit", true)), "tester");
+
+            Assert.That(node.Host.Identity.IsSelfSigned, Is.False);
+            Assert.That(node.Host.Identity.Chain,        Has.Count.EqualTo(1));
+            Assert.That(node.StatusJSON()["ntsKE"]!["tls"]!["intermediates"]!.Value<Int32>(), Is.EqualTo(1));
+
+            using var trustedRoot = X509CertificateLoader.LoadCertificate(root.Certificate.GetEncoded());
+
+            var client = new NTSClient(
+                             DomainName.Parse("localhost"),
+                             NTSKE_Port:          node.Settings.NTSKEPort,
+                             NTP_Port:            node.Settings.NTPPort,
+                             IPVersionPreference: IPVersionPreference.IPv4Only,
+                             Timeout:             TimeSpan.FromSeconds(10),
+                             RemoteCertificateValidator: (_, leaf, presentedChain, _, _) => {
+
+                                 if (leaf is null || presentedChain is null)
+                                     return TLSValidationResult.Failed("No certificate presented.");
+
+                                 using var verify = new X509Chain();
+                                 verify.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                                 verify.ChainPolicy.TrustMode      = X509ChainTrustMode.CustomRootTrust;
+                                 verify.ChainPolicy.CustomTrustStore.Add(trustedRoot);
+                                 verify.ChainPolicy.ExtraStore.AddRange(presentedChain.ChainPolicy.ExtraStore);
+
+                                 return verify.Build(leaf)
+                                            ? TLSValidationResult.Success()
+                                            : TLSValidationResult.Failed("Intermediate CA was missing from TLS handshake.");
+
+                             }
+                         );
+
+            var keyExchange = await client.GetNTSKERecords();
+            Assert.That(keyExchange.Success, Is.True, keyExchange.ErrorMessage?.ToString());
+
+        }
+
+        #endregion
+
+        #region PlainNTPDisabled_IgnoresPlainQueriesAndAnswersNTS()
+
+        [Test]
+        public async Task PlainNTPDisabled_IgnoresPlainQueriesAndAnswersNTS()
+        {
+
+            var node = await Started(new JObject(new JProperty("plainNTP", false)));
+
+            // Send a raw 48-byte plain NTPv4 client query (0x23 ...): server must ignore it.
+            using (var udp = new UdpClient())
+            {
+                var packet    = new Byte[48];
+                packet[0]     = 0x23;
+                await udp.SendAsync(packet, new IPEndPoint(System.Net.IPAddress.Loopback, node.Settings.NTPPort.ToInt32()));
+
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(350));
+                Assert.That(async () => await udp.ReceiveAsync(cts.Token), Throws.InstanceOf<OperationCanceledException>());
+            }
+
+            Assert.That(await WithinASecond(() => node.Host.Metrics.NTPPlainRequestsIgnored >= 1), Is.True);
+
+            // NTS-authenticated query still succeeds.
+            var client      = ClientOf(node);
+            var keyExchange = await client.GetNTSKERecords();
+            Assert.That(keyExchange.Success, Is.True, keyExchange.ErrorMessage?.ToString());
+
+            var query       = await client.QueryTime(NTSKEResponse: keyExchange.Response, Timeout: TimeSpan.FromSeconds(5));
+            Assert.That(query.Success, Is.True, query.ErrorMessage);
+
+        }
+
+        #endregion
+
+        #region NTPv5Enabled_NegotiatesAndAnswersAuthenticatedNTPv5()
+
+        [Test]
+        public async Task NTPv5Enabled_NegotiatesAndAnswersAuthenticatedNTPv5()
+        {
+
+            var node   = await Started(new JObject(new JProperty("ntpv5", true)));
+
+            var client = new NTSClient(
+                             DomainName.Parse("localhost"),
+                             NTSKE_Port:                  node.Settings.NTSKEPort,
+                             NTP_Port:                    node.Settings.NTPPort,
+                             RemoteCertificateValidator:  (_, certificate, _, _, _)
+                                                              => certificate is not null &&
+                                                                 Convert.ToHexString(SHA256.HashData(certificate.RawData)) == node.Host.Identity.Fingerprint
+                                                                     ? TLSValidationResult.Success()
+                                                                     : TLSValidationResult.Failed("fingerprint mismatch"),
+                             IPVersionPreference:         IPVersionPreference.IPv4Only,
+                             Timeout:                     TimeSpan.FromSeconds(10)
+                         ) {
+                             NTPv5 = NTPv5Support.Draft
+                         };
+
+            var keyExchange = await client.GetNTSKERecords();
+            Assert.That(keyExchange.Success, Is.True, keyExchange.ErrorMessage?.ToString());
+            Assert.That(keyExchange.Response!.NextProtocols, Does.Contain(NTPv5Draft.NTSNextProtocolId));
+
+            var query = await client.QueryNTPv5(Timeout:       TimeSpan.FromSeconds(5),
+                                                NTSKEResponse: keyExchange.Response);
+
+            Assert.That(query.Success, Is.True, query.ErrorMessage);
+            Assert.That(node.Host.Metrics.NTPv5RequestsReceived,           Is.GreaterThanOrEqualTo(1));
+            Assert.That(node.Host.Metrics.NTPv5ResponsesSent,              Is.GreaterThanOrEqualTo(1));
+            Assert.That(node.Host.Metrics.NTPv5AuthenticatedResponsesSent, Is.GreaterThanOrEqualTo(1));
+
+        }
+
+        #endregion
+
+        #region SSHOnlyNTSKE_ClosesTLSPortAndServesNTSKEAndNTPOverSSH()
+
+        [Test]
+        public async Task SSHOnlyNTSKE_ClosesTLSPortAndServesNTSKEAndNTPOverSSH()
+        {
+
+            var sshKey = SshHostKey.GenerateEd25519();
+            var line   = SshPublicKey.FromHostKey(sshKey, "cs001").ToAuthorizedKeyLine();
+
+            var node   = await Started(new JObject(
+                             new JProperty("ntsKEOverTLS", false),
+                             new JProperty("ssh", new JObject(
+                                 new JProperty("enabled", true),
+                                 new JProperty("ntp",     false),
+                                 new JProperty("clients", new JArray(
+                                     new JObject(
+                                         new JProperty("name", "cs001"),
+                                         new JProperty("keys", new JArray(line))
+                                     )
+                                 ))
+                             ))
+                         ));
+
+            // 1. NTS-KE over TLS TCP port is not listening at all.
+            var tlsKeyExchange = await ClientOf(node).GetNTSKERecords(Timeout: TimeSpan.FromSeconds(2));
+            Assert.That(tlsKeyExchange.Success, Is.False);
+
+            // 2. NTS-KE over SSH + UDP NTP+NTS works.
+            await using var ssh = await ConnectOverSSH(node, "cs001", sshKey);
+            var client          = ClientOf(node);
+            var sshKeyExchange  = await client.GetNTSKERecordsOverSSH(ssh);
+
+            Assert.That(sshKeyExchange.Success, Is.True, sshKeyExchange.ErrorMessage?.ToString());
+
+            var udpQuery = await client.QueryTime(NTSKEResponse: sshKeyExchange.Response, Timeout: TimeSpan.FromSeconds(5));
+            Assert.That(udpQuery.Success, Is.True, udpQuery.ErrorMessage);
+
+            // 3. Switch NTP over SSH on via CLI ('ntsClients ntp on') and verify PutSSH rejects unknown JSON keys.
+            var toggled = await AtTheConsole(node, "ntsClients ntp on");
+            Assert.That(toggled,         Is.EqualTo(new[] { "NTP is served over SSH from now on." }));
+            Assert.That(node.NTPOverSSH, Is.True);
+
+            using var admin = new HttpClient();
+            admin.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
+                                                            "Basic",
+                                                            Convert.ToBase64String(Encoding.UTF8.GetBytes($"{WWCPNode.DefaultAdminUser}:{node.GeneratedPassword}"))
+                                                        );
+
+            var badPut = await admin.PutAsync($"{node.APIURL}v1/ntsServer/ssh",
+                                              new StringContent("""{ "unknownKey": true }""", Encoding.UTF8, "application/json"));
+            Assert.That((Int32) badPut.StatusCode, Is.EqualTo(400));
+
+            // 4. Query NTP directly over the SSH subsystem "ntp@open.charging.cloud" on a newly signed-in session.
+            await using var sshWithNTP = await ConnectOverSSH(node, "cs001", sshKey);
+            await using var channel    = await NTPOverSSHChannel.OpenAsync(sshWithNTP);
+            var             sshQuery   = await client.QueryTimeOverSSH(channel, Timeout: TimeSpan.FromSeconds(5));
+
+            Assert.That(sshQuery.Success, Is.True, sshQuery.ErrorMessage);
+            Assert.That(node.Host.Metrics.NTPOverSSHChannelsOpened,   Is.GreaterThanOrEqualTo(1));
+            Assert.That(node.Host.Metrics.NTPOverSSHRequestsReceived, Is.GreaterThanOrEqualTo(1));
+
+        }
+
+        #endregion
+
+        #region NTPOverTLS_WorksWithoutAndWithMutualTLSClientRoots()
+
+        [Test]
+        public async Task NTPOverTLS_WorksWithoutAndWithMutualTLSClientRoots()
+        {
+
+            var tlsPort = TestPorts.Free();
+            var node    = await Started(new JObject(
+                              new JProperty("ntpOverTLS", new JObject(
+                                  new JProperty("port",               tlsPort.ToUInt16()),
+                                  new JProperty("clientCertificates", false)
+                              ))
+                          ));
+
+            TLSValidationResult PinServer(Object                                                   Sender,
+                                          System.Security.Cryptography.X509Certificates.X509Certificate2? Cert,
+                                          X509Chain?                                               Chain,
+                                          NTPOverTLS_TLSClient                                     Client,
+                                          System.Net.Security.SslPolicyErrors                      Errors)
+                => Cert is not null &&
+                   Convert.ToHexString(SHA256.HashData(Cert.RawData)) == node.Host.Identity.Fingerprint
+                       ? TLSValidationResult.Success()
+                       : TLSValidationResult.Failed("server fingerprint mismatch");
+
+            // 1. Without mTLS: query over TLS 1.3 succeeds.
+            var plainClient = new NTPOverTLSClient(
+                                  Host:                       "127.0.0.1",
+                                  Port:                       tlsPort,
+                                  RemoteCertificateValidator: PinServer,
+                                  Timeout:                    TimeSpan.FromSeconds(5)
+                              );
+
+            var first = await plainClient.QueryTime();
+            Assert.That(first.Success, Is.True, first.ErrorMessage);
+            Assert.That(node.Host.Metrics.NTPOverTLSResponsesSent, Is.EqualTo(1));
+
+            // 2. Enable clientCertificates (mTLS) and import a trusted ClientRoot CA.
+            var trustedClientCA   = MakeCA("Trusted Client Root CA");
+            var untrustedClientCA = MakeCA("Untrusted Client Root CA");
+            var validClientLeaf   = MakeLeaf("evse-01", trustedClientCA.Certificate,   trustedClientCA.PrivateKey,   ClientAuth: true);
+            var rogueClientLeaf   = MakeLeaf("evse-99", untrustedClientCA.Certificate, untrustedClientCA.PrivateKey, ClientAuth: true);
+
+            Assert.That(node.Certificates.Import(Encoding.UTF8.GetBytes(ToPEM(trustedClientCA.Certificate)),
+                                                 CertificateKind.ClientRoot,
+                                                 Password: null,
+                                                 Label:    "trusted-client-ca",
+                                                 out _,
+                                                 out var importError),
+                        Is.True, importError);
+
+            var change = await node.ChangeSettingsAsync(
+                             new JObject(new JProperty("ntpOverTLS", new JObject(new JProperty("clientCertificates", true)))),
+                             "tester"
+                         );
+            Assert.That(change.IsDone, Is.True, change.NotApplied ?? change.Refused ?? change.NotSaved);
+
+            // Without a client certificate -> refused.
+            var withoutCert = await plainClient.QueryTime();
+            Assert.That(withoutCert.Success, Is.False);
+
+            // With a client certificate from an untrusted CA -> refused.
+            var rogueClient = new NTPOverTLSClient(
+                                  Host:                       "127.0.0.1",
+                                  Port:                       tlsPort,
+                                  RemoteCertificateValidator: PinServer,
+                                  ClientCertificate:          rogueClientLeaf.Certificate,
+                                  ClientPrivateKey:           rogueClientLeaf.PrivateKey,
+                                  Timeout:                    TimeSpan.FromSeconds(5)
+                              );
+            var withRogueCert = await rogueClient.QueryTime();
+            Assert.That(withRogueCert.Success, Is.False);
+
+            // With a client certificate chaining to the imported ClientRoot -> succeeds!
+            var trustedClient = new NTPOverTLSClient(
+                                    Host:                       "127.0.0.1",
+                                    Port:                       tlsPort,
+                                    RemoteCertificateValidator: PinServer,
+                                    ClientCertificate:          validClientLeaf.Certificate,
+                                    ClientPrivateKey:           validClientLeaf.PrivateKey,
+                                    Timeout:                    TimeSpan.FromSeconds(5)
+                                );
+            var withValidCert = await trustedClient.QueryTime();
+            Assert.That(withValidCert.Success, Is.True, withValidCert.ErrorMessage);
+            Assert.That(node.Host.Metrics.NTPOverTLSResponsesSent, Is.EqualTo(2));
+
+        }
+
+        #endregion
+
+        #region AccessList_DeniesAndAllowsLongestPrefix_AndMetricsExposeAll32Counters()
+
+        [Test]
+        public async Task AccessList_DeniesAndAllowsLongestPrefix_AndMetricsExposeAll32Counters()
+        {
+
+            var node = await Started(new JObject(
+                           new JProperty("access", new JObject(
+                               new JProperty("deny", new JArray("127.0.0.0/8"))
+                           ))
+                       ));
+
+            Assert.That(node.Host.MetricsJSON().Properties().Count(), Is.EqualTo(32));
+
+            // 127.0.0.1 is denied by 127.0.0.0/8 -> dropped and counted in NTPRequestsDenied.
+            using (var udp = new UdpClient())
+            {
+                var packet    = new Byte[48];
+                packet[0]     = 0x23;
+                await udp.SendAsync(packet, new IPEndPoint(System.Net.IPAddress.Loopback, node.Settings.NTPPort.ToInt32()));
+
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(350));
+                Assert.That(async () => await udp.ReceiveAsync(cts.Token), Throws.InstanceOf<OperationCanceledException>());
+            }
+
+            Assert.That(await WithinASecond(() => node.Host.Metrics.NTPRequestsDenied >= 1), Is.True);
+
+            // Reconfigure with narrower allow 127.0.0.1/32 over deny 127.0.0.0/8 -> allowed,
+            // and the earlier NTPRequestsDenied count is preserved across server recreation!
+            var change = await node.ChangeSettingsAsync(
+                             new JObject(new JProperty("access", new JObject(
+                                 new JProperty("allow", new JArray("127.0.0.1/32")),
+                                 new JProperty("deny",  new JArray("127.0.0.0/8"))
+                             ))),
+                             "tester"
+                         );
+            Assert.That(change.IsDone, Is.True, change.NotApplied ?? change.Refused ?? change.NotSaved);
+
+            var client      = ClientOf(node);
+            var keyExchange = await client.GetNTSKERecords();
+            Assert.That(keyExchange.Success, Is.True, keyExchange.ErrorMessage?.ToString());
+
+            var query       = await client.QueryTime(NTSKEResponse: keyExchange.Response, Timeout: TimeSpan.FromSeconds(5));
+            Assert.That(query.Success, Is.True, query.ErrorMessage);
+
+            var metricsJson = node.Host.MetricsJSON();
+            Assert.That(metricsJson["ntpRequestsDenied"]!.Value<Int64>(), Is.GreaterThanOrEqualTo(1));
+            Assert.That(metricsJson["ntpResponsesSent"]!. Value<Int64>(), Is.GreaterThanOrEqualTo(1));
+
+        }
+
+        #endregion
+
+    }
+
+}

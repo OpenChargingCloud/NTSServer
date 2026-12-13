@@ -1,4 +1,5 @@
 import { api,
+         type InterleavedMode,
          type TimeServerSettings,
          type TimeServerSettingsChange,
          type TimeSource }  from '../api/client';
@@ -64,6 +65,8 @@ export const timeServerSettingsPage: Page = {
                     <div class="cards stacked">
                         ${timeSourceCard(settings)}
                         ${listeningCard(settings)}
+                        ${ntpOverTLSCard(settings)}
+                        ${accessCard(settings)}
                         ${namesCard(settings)}
                     </div>
 
@@ -186,8 +189,14 @@ export const timeServerSettingsPage: Page = {
         }
 
 
-        /** The address and the ports, and whether a client asking too often is told to slow down. */
+        /** The address, the ports, the protocols and how rate limiting treats a client asking too often. */
         function listeningCard(Settings: TimeServerSettings): TemplateResult {
+
+            const ntsKEOverTLS    = Settings.ntsKEOverTLS    ?? true;
+            const plainNTP        = Settings.plainNTP        ?? true;
+            const ntpv5           = Settings.ntpv5           ?? false;
+            const interleavedMode = Settings.interleavedMode ?? 'everyone';
+            const limiter         = Settings.rateLimiter;
 
             return html`
                 <section class="card" id="listening">
@@ -202,6 +211,12 @@ export const timeServerSettingsPage: Page = {
                             <span class="hint">An IPv4 or IPv6 address, <code>0.0.0.0</code> for every IPv4 one, <code>any</code> for both families.</span>
                         </label>
 
+                        <label class="checkbox">
+                            <input type="checkbox" name="ntsKEOverTLS" ?checked=${ntsKEOverTLS} ?disabled=${!mayChange} />
+                            Serve NTS-KE over TLS 1.3
+                            <span class="hint">Switched off, key exchanges run over SSH alone and the TCP port below is not opened.</span>
+                        </label>
+
                         <label>NTS-KE over TLS (TCP)
                             <input type="number" name="ntsKEPort" min="1" max="65535" step="1" required
                                    value="${Settings.ntsKEPort}" ?disabled=${!mayChange} />
@@ -213,10 +228,54 @@ export const timeServerSettingsPage: Page = {
                         </label>
 
                         <label class="checkbox">
+                            <input type="checkbox" name="plainNTP" ?checked=${plainNTP} ?disabled=${!mayChange} />
+                            Answer plain NTP requests without NTS
+                            <span class="hint">Switched off, unauthenticated UDP queries are ignored and only NTS-authenticated NTP is answered.</span>
+                        </label>
+
+                        <label class="checkbox">
+                            <input type="checkbox" name="ntpv5" ?checked=${ntpv5} ?disabled=${!mayChange} />
+                            Answer NTPv5 (draft) requests
+                            <span class="hint">Draft IETF NTPv5 alongside NTPv4, including NTS authentication.</span>
+                        </label>
+
+                        <label>Interleaved transmit timestamps (RFC 9769)
+                            <select name="interleavedMode" ?disabled=${!mayChange}>
+                                <option value="everyone"          ?selected=${interleavedMode === 'everyone'}>Everyone</option>
+                                <option value="authenticatedOnly" ?selected=${interleavedMode === 'authenticatedOnly'}>NTS-authenticated queries only</option>
+                                <option value="disabled"          ?selected=${interleavedMode === 'disabled'}>Disabled</option>
+                            </select>
+                        </label>
+
+                        <label class="checkbox">
                             <input type="checkbox" name="rateLimit" ?checked=${Settings.rateLimit} ?disabled=${!mayChange} />
                             Tell a client that asks too often to slow down
                             <span class="hint">With a RATE kiss-o'-death rather than the time (RFC 8633).</span>
                         </label>
+
+                        ${limiter === undefined ? nothing : html`
+                            <h3>Rate limiter</h3>
+
+                            <label>Minimum interval per client (s)
+                                <input type="number" name="rateLimiterMinimumIntervalSeconds" min="0.1" max="3600" step="0.1"
+                                       value="${limiter.minimumIntervalSeconds}" ?disabled=${!mayChange} />
+                            </label>
+
+                            <label>Burst (queries)
+                                <input type="number" name="rateLimiterBurst" min="1" max="1000" step="1"
+                                       value="${limiter.burst}" ?disabled=${!mayChange} />
+                            </label>
+
+                            <label>At most one RATE kiss every (s)
+                                <input type="number" name="rateLimiterKissIntervalSeconds" min="1" max="86400" step="1"
+                                       value="${limiter.kissIntervalSeconds}" ?disabled=${!mayChange} />
+                            </label>
+
+                            <label>At most RATE kisses overall (/s)
+                                <input type="number" name="rateLimiterMaxKissesPerSecond" min="0" max="1000" step="0.1"
+                                       value="${limiter.maxKissesPerSecond}" ?disabled=${!mayChange} />
+                            </label>
+                        `}
 
                     </div>
 
@@ -224,6 +283,83 @@ export const timeServerSettingsPage: Page = {
                         Other ports are answered on at once, by the server made anew; one somebody else has changes
                         nothing. Clients have to be told them.
                     </p>
+
+                </section>
+            `;
+
+        }
+
+
+        /** NTP over TLS 1.3 (BSI TR-03109-5 § 7), with optional client certificate verification. */
+        function ntpOverTLSCard(Settings: TimeServerSettings): TemplateResult {
+
+            const overTLS = Settings.ntpOverTLS;
+
+            return html`
+                <section class="card" id="ntp-over-tls">
+
+                    <h2><i class="fa-solid fa-shield-halved"></i> NTP over TLS</h2>
+
+                    <div class="form-stack">
+
+                        <label>TCP port
+                            <input type="number" name="ntpOverTLSPort" min="1" max="65535" step="1"
+                                   value="${overTLS?.port ?? ''}" placeholder="off" ?disabled=${!mayChange} />
+                            <span class="hint">
+                                BSI TR-03109-5 § 7: length-prefixed NTPv4 over TLS 1.3 (ALPN <code>ntp</code>), showing the
+                                same server identity as NTS-KE over TLS. Empty, NTP over TLS is off.
+                            </span>
+                        </label>
+
+                        <label class="checkbox">
+                            <input type="checkbox" name="ntpOverTLSClientCertificates" ?checked=${overTLS?.clientCertificates ?? false} ?disabled=${!mayChange} />
+                            Require a client certificate (mTLS)
+                            <span class="hint">
+                                Held to the Client roots on the <a href="${toURL('/configuration/certificates')}">Trusted certificates</a> page.
+                            </span>
+                        </label>
+
+                        <label>Idle connection timeout (s)
+                            <input type="number" name="ntpOverTLSIdleTimeoutSeconds" min="1" max="86400" step="1"
+                                   value="${overTLS?.idleTimeoutSeconds ?? 30}" ?disabled=${!mayChange} />
+                        </label>
+
+                    </div>
+
+                </section>
+            `;
+
+        }
+
+
+        /** Network access lists (RFC 8633 § 5.1) for NTP, NTS-KE over TLS and NTP over TLS. */
+        function accessCard(Settings: TimeServerSettings): TemplateResult {
+
+            const allow = (Settings.access?.allow ?? []).join('\n');
+            const deny  = (Settings.access?.deny  ?? []).join('\n');
+
+            return html`
+                <section class="card" id="access">
+
+                    <h2><i class="fa-solid fa-filter"></i> Who may reach the ports</h2>
+
+                    <div class="form-stack">
+
+                        <label>Allow (IP addresses or CIDR networks)
+                            <textarea name="accessAllow" rows="2" spellcheck="false" ?disabled=${!mayChange}
+                                      placeholder="every network unless listed"
+                                      .defaultValue=${allow}></textarea>
+                            <span class="hint">One per line or separated by commas (e.g. <code>192.168.1.0/24</code>, <code>fd00::/64</code>). Empty allows every address not denied below.</span>
+                        </label>
+
+                        <label>Deny (IP addresses or CIDR networks)
+                            <textarea name="accessDeny" rows="2" spellcheck="false" ?disabled=${!mayChange}
+                                      placeholder="none"
+                                      .defaultValue=${deny}></textarea>
+                            <span class="hint">Checked first: an address matching a denied network is dropped silently unless a narrower rule above allows it.</span>
+                        </label>
+
+                    </div>
 
                 </section>
             `;
@@ -364,31 +500,57 @@ export const timeServerSettingsPage: Page = {
  */
 export function changeFrom(Form: HTMLFormElement): TimeServerSettingsChange {
 
-    const input  = (Name: string) => Form.querySelector<HTMLInputElement>(`[name="${Name}"]`);
-    const text   = (Name: string) => input(Name)?.value.trim() || null;
-    const number = (Name: string) => { const value = numberFrom(input(Name)?.value ?? ''); return Number.isNaN(value) ? null : value; };
-    const chosen = [ ...Form.querySelectorAll<HTMLInputElement>('input[name="timeSource"]') ].find(radio => radio.checked)?.value;
+    const input    = (Name: string) => Form.querySelector<HTMLInputElement>(`[name="${Name}"]`);
+    const select   = (Name: string) => Form.querySelector<HTMLSelectElement>(`[name="${Name}"]`);
+    const area     = (Name: string) => Form.querySelector<HTMLTextAreaElement>(`[name="${Name}"]`);
+    const text     = (Name: string) => input(Name)?.value.trim() || null;
+    const number   = (Name: string) => { const value = numberFrom(input(Name)?.value ?? ''); return Number.isNaN(value) ? null : value; };
+    const networks = (Name: string) => (area(Name)?.value ?? '').split(/[\s,]+/).map(item => item.trim()).filter(item => item.length > 0);
+    const chosen   = [ ...Form.querySelectorAll<HTMLInputElement>('input[name="timeSource"]') ].find(radio => radio.checked)?.value;
 
-    return {
-        timeSource:  (chosen ?? 'local') as TimeSource,
-        local:       {
-                         stratum:           number('stratum'),
-                         referenceId:       text('referenceId'),
-                         rootDispersionMs:  number('rootDispersionMs')
-                     },
-        upstream:    {
-                         group:             text('group'),
-                         pollSeconds:       number('pollSeconds'),
-                         stepThresholdMs:   number('stepThresholdMs'),
-                         maxSlewPPM:        number('maxSlewPPM'),
-                         holdoverMinutes:   number('holdoverMinutes')
-                     },
-        listen:      text('listen'),
-        ntsKEPort:   number('ntsKEPort'),
-        ntpPort:     number('ntpPort'),
-        rateLimit:   input('rateLimit')?.checked ?? false,
-        hostname:    text('hostname'),
-        ntpServer:   text('ntpServer')
+    const change: TimeServerSettingsChange = {
+        timeSource:       (chosen ?? 'local') as TimeSource,
+        local:            {
+                              stratum:           number('stratum'),
+                              referenceId:       text('referenceId'),
+                              rootDispersionMs:  number('rootDispersionMs')
+                          },
+        upstream:         {
+                              group:             text('group'),
+                              pollSeconds:       number('pollSeconds'),
+                              stepThresholdMs:   number('stepThresholdMs'),
+                              maxSlewPPM:        number('maxSlewPPM'),
+                              holdoverMinutes:   number('holdoverMinutes')
+                          },
+        listen:           text('listen'),
+        ntsKEOverTLS:     input('ntsKEOverTLS')?.checked ?? true,
+        ntsKEPort:        number('ntsKEPort'),
+        ntpPort:          number('ntpPort'),
+        plainNTP:         input('plainNTP')?.checked ?? true,
+        ntpv5:            input('ntpv5')?.checked ?? false,
+        interleavedMode:  (select('interleavedMode')?.value ?? 'everyone') as InterleavedMode,
+        rateLimit:        input('rateLimit')?.checked ?? false,
+        ntpOverTLS:       {
+                              port:                number('ntpOverTLSPort'),
+                              clientCertificates:  input('ntpOverTLSClientCertificates')?.checked ?? false,
+                              idleTimeoutSeconds:  number('ntpOverTLSIdleTimeoutSeconds')
+                          },
+        access:           {
+                              allow:  networks('accessAllow'),
+                              deny:   networks('accessDeny')
+                          },
+        hostname:         text('hostname'),
+        ntpServer:        text('ntpServer')
     };
+
+    if (input('rateLimiterMinimumIntervalSeconds') !== null)
+        change.rateLimiter = {
+            minimumIntervalSeconds:  number('rateLimiterMinimumIntervalSeconds'),
+            burst:                   number('rateLimiterBurst'),
+            kissIntervalSeconds:     number('rateLimiterKissIntervalSeconds'),
+            maxKissesPerSecond:      number('rateLimiterMaxKissesPerSecond')
+        };
+
+    return change;
 
 }

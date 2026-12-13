@@ -54,7 +54,8 @@ startNode({
             believes:  html`
                 What this NTS server believes, beside the roots of this machine: an upstream time server or a name
                 server with a CA of its own - or a self-signed certificate - is reached through one of these, as a
-                TLS root for "nts".
+                TLS root for "nts"; and where NTP over TLS requires client certificates, clients are held to the
+                Client roots kept here.
             `,
             presents:  html`
                 What it will show a server that asks who it is, with its private key. Kept for when this NTS server

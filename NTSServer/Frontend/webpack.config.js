@@ -1,11 +1,13 @@
-'use strict';
+import fs                    from 'node:fs';
+import path                  from 'node:path';
+import { fileURLToPath }     from 'node:url';
 
-const path                  = require('path');
-const HtmlWebpackPlugin     = require('html-webpack-plugin');
-const MiniCssExtractPlugin  = require('mini-css-extract-plugin');
-const TerserPlugin          = require('terser-webpack-plugin');
+import HtmlWebpackPlugin     from 'html-webpack-plugin';
+import MiniCssExtractPlugin  from 'mini-css-extract-plugin';
+import TerserPlugin          from 'terser-webpack-plugin';
 
-const appVersion            = require('./package.json').version;
+const __dirname   = path.dirname(fileURLToPath(import.meta.url));
+const appVersion  = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version;
 
 // Everything webpack emits lands in dist/ and is embedded into the C# assembly
 // by ../NTSServer.csproj (target "EmbedFrontend"):
@@ -23,7 +25,7 @@ const appVersion            = require('./package.json').version;
 // path "assets/app.1234.js" onto the manifest resource name
 // "<prefix>assets.app.1234.js", so a dot in a directory name would be ambiguous.
 
-module.exports = (env, argv) => {
+export default (env, argv) => {
 
     const isProduction = argv.mode === 'production';
 

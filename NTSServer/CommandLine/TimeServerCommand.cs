@@ -21,6 +21,8 @@ using System.Globalization;
 
 using org.GraphDefined.Vanaheimr.CLI;
 using org.GraphDefined.Vanaheimr.Illias;
+using org.GraphDefined.Vanaheimr.Hermod;
+using org.GraphDefined.Vanaheimr.Norn.NTP;
 using org.GraphDefined.Vanaheimr.Norn.NTS;
 
 using cloud.charging.open.protocols.WWCP.Node.Web;
@@ -104,16 +106,64 @@ namespace cloud.charging.open.NTSServer.CommandLine
             var lines     = new List<String> {
 
                 $"time source     {(settings.TimeSource == TimeSource.Local ? "this machine's clock" : $"upstream, NTS group '{settings.Upstream.Group}'")}",
-                $"answering       {(host.IsServing ? $"yes, since {host.ServingSince:yyyy-MM-dd HH:mm:ss} UTC" : "no - " + (settings.TimeSource == TimeSource.Upstream ? "the time is not synchronized" : "see the log"))}",
-                $"NTS-KE (TLS)    TCP {TimeServerSettings.TextOf(settings.Listen)}:{settings.NTSKEPort}, {host.Identity.Subject}, until {host.Identity.NotAfter:yyyy-MM-dd}",
-                $"                SHA-256 {host.Identity.Fingerprint}",
-                $"                {host.Identity.Source}",
-                $"NTS-KE (SSH)    " + (node.NTSKEOverSSH
-                                          ? $"{node.SSHURL}, subsystem {NTSKE_SSH.SubsystemName}, {node.SSHClients.Clients.Count} NTS client(s)"
-                                          : settings.SSHEnabled ? "switched on, but the SSH server is off" : "switched off"),
-                $"                host key {node.SSHHostKey ?? "not known yet"}",
-                $"NTP             UDP {TimeServerSettings.TextOf(settings.Listen)}:{settings.NTPPort}" +
-                                  (host.AdvertisedNTP is not null ? $", the key exchange names {host.AdvertisedNTP}" : ""),
+                $"answering       {(host.IsServing ? $"yes, since {host.ServingSince:yyyy-MM-dd HH:mm:ss} UTC" : "no - " + (settings.TimeSource == TimeSource.Upstream ? "the time is not synchronized" : "see the log"))}"
+
+            };
+
+            if (settings.NTSKEOverTLS)
+            {
+                lines.Add($"NTS-KE (TLS)    TCP {TimeServerSettings.TextOf(settings.Listen)}:{settings.NTSKEPort}, {host.Identity.Subject}, until {host.Identity.NotAfter:yyyy-MM-dd}" +
+                          (host.Identity.Chain.Count > 0 ? $" (+{host.Identity.Chain.Count} intermediate(s))" : ""));
+                lines.Add($"                SHA-256 {host.Identity.Fingerprint}");
+                lines.Add($"                {host.Identity.Source}");
+            }
+            else
+                lines.Add("NTS-KE (TLS)    switched off");
+
+            lines.Add($"NTS-KE (SSH)    " + (node.NTSKEOverSSH
+                                                 ? $"{node.SSHURL}, subsystem {NTSKE_SSH.SubsystemName}, {node.SSHClients.Clients.Count} NTS client(s)"
+                                                 : settings.SSHEnabled ? "switched on, but the SSH server is off" : "switched off"));
+            lines.Add($"                host key {node.SSHHostKey ?? "not known yet"}");
+
+            lines.Add($"NTP             UDP {TimeServerSettings.TextOf(settings.Listen)}:{settings.NTPPort}" +
+                      (!settings.PlainNTP ? ", NTP+NTS alone" : "") +
+                      (settings.NTPv5 ? ", NTPv5 (draft)" : "") +
+                      (settings.InterleavedMode != InterleavedModePolicy.Everyone ? $", interleaved {TimeServerSettings.TextOf(settings.InterleavedMode)}" : "") +
+                      (host.AdvertisedNTP is not null ? $", the key exchange names {host.AdvertisedNTP}" : ""));
+
+            if (settings.NTPOverTLS.Port is IPPort ntpOverTLSPort)
+                lines.Add($"NTP (TLS)       TCP {TimeServerSettings.TextOf(settings.Listen)}:{ntpOverTLSPort}" +
+                          (settings.NTPOverTLS.ClientCertificates ? ", client certificate required" : ""));
+
+            if (settings.SSHNTP || node.NTPOverSSH)
+                lines.Add($"NTP (SSH)       " + (node.NTPOverSSH
+                                                     ? $"{node.SSHURL}, subsystem {NTPOverSSH.SubsystemName}"
+                                                     : "switched on, but the SSH server is off"));
+
+            if (!settings.Access.IsEveryone)
+                lines.Add($"access          allow {(settings.Access.Allow.Count == 0 ? "all" : String.Join(", ", settings.Access.Allow))}; " +
+                          $"deny {(settings.Access.Deny.Count == 0 ? "none" : String.Join(", ", settings.Access.Deny))}");
+
+            var extras = new List<String>();
+
+            if (metrics.NTPv5ResponsesSent > 0)
+                extras.Add($"{metrics.NTPv5ResponsesSent} NTPv5");
+
+            if (metrics.NTPOverTLSResponsesSent > 0)
+                extras.Add($"{metrics.NTPOverTLSResponsesSent} NTP-over-TLS");
+
+            if (metrics.NTPOverSSHRequestsReceived > 0)
+                extras.Add($"{metrics.NTPOverSSHRequestsReceived} NTP-over-SSH");
+
+            if (metrics.NTPPlainRequestsIgnored > 0)
+                extras.Add($"{metrics.NTPPlainRequestsIgnored} plain ignored");
+
+            var denied = metrics.NTPRequestsDenied + metrics.NTSKEConnectionsDenied + metrics.NTPOverTLSConnectionsDenied;
+
+            if (denied > 0)
+                extras.Add($"{denied} denied");
+
+            lines.AddRange([
                 $"clock           {node.Clock.GetUtcNow():yyyy-MM-dd HH:mm:ss.fff} UTC" +
                                   (node.Clock.IsFreeRunning
                                        ? String.Create(CultureInfo.InvariantCulture, $", free-running base corrected by {node.Clock.Correction.TotalMilliseconds:+0.000;-0.000} ms at {node.Clock.Frequency * 1e6:+0.000;-0.000} ppm")
@@ -128,11 +178,11 @@ namespace cloud.charging.open.NTSServer.CommandLine
                 $"answered        {metrics.NTPResponsesSent} NTP response(s) to {metrics.NTPRequestsReceived} request(s)" +
                                   (metrics.NTPSignedResponsesSent > 0 ? $" ({metrics.NTPSignedResponsesSent} signed)" : "") + ", " +
                                   $"{metrics.NTSKEResponsesSent} key exchange(s) of {metrics.NTSKEConnectionsAccepted} connection(s)" +
+                                  (extras.Count > 0 ? $" ({String.Join(", ", extras)})" : "") +
                                   (metrics.NTPRequestsInvalid > 0 || metrics.NTSKEHandshakeFailures > 0
                                        ? $"; {metrics.NTPRequestsInvalid} invalid NTP request(s), {metrics.NTSKEHandshakeFailures} failed handshake(s)"
                                        : "")
-
-            };
+            ]);
 
             if (node.Upstream is UpstreamDiscipline following)
                 lines.AddRange(UpstreamLines(following.Status()));

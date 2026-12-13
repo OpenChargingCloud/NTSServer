@@ -33,14 +33,14 @@ namespace cloud.charging.open.NTSServer.SecureShell
     /// <summary>
     /// The NTS clients of the "ntsServer" section, as logins of the node's SSH
     /// server: a machine signs in under its name with one of its keys, for
-    /// NTS-KE over SSH and nothing else.
+    /// NTS-KE over SSH (and, where served, NTP over SSH) and nothing else.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// <b>Only the key exchange.</b> The node confines every such login to the
-    /// subsystems named here - no terminal, no command line, no SFTP - and
-    /// names none while NTS-KE over SSH is switched off, which is also when no
-    /// NTS client is let in at all.
+    /// <b>Only the time subsystems.</b> The node confines every such login to
+    /// the subsystems named here - no terminal, no command line, no SFTP - and
+    /// names none while neither NTS-KE nor NTP over SSH is served, which is
+    /// also when no NTS client is let in at all.
     /// </para>
     /// <para>
     /// <b>Its own keys, as OpenSSH holds them.</b> Each key is an
@@ -78,6 +78,8 @@ namespace cloud.charging.open.NTSServer.SecureShell
         public static readonly  TimeSpan  SayAgainAfter  = TimeSpan.FromMinutes(1);
 
         private readonly Func<Boolean>                                 served;
+        private readonly String?                                       ntpSubsystem;
+        private readonly Func<Boolean>                                 ntpServed;
         private readonly TimeProvider                                  timeProvider;
         private readonly ConcurrentDictionary<String, DateTimeOffset>  said     = [];
         private volatile IReadOnlyDictionary<String, (NTSClientEntry Entry, IReadOnlyList<AuthorizedKey> Keys)>  clients
@@ -90,13 +92,20 @@ namespace cloud.charging.open.NTSServer.SecureShell
         /// <summary>
         /// "ntsclient".
         /// </summary>
-        public String  PrincipalKind
+        public String   PrincipalKind
             => Kind;
 
         /// <summary>
-        /// The subsystem the clients get.
+        /// The subsystem of NTS-KE over SSH the clients get.
         /// </summary>
-        public String  Subsystem      { get; }
+        public String   Subsystem      { get; }
+
+        /// <summary>
+        /// The optional subsystem of NTP over SSH the clients also get when it
+        /// is served.
+        /// </summary>
+        public String?  NTPSubsystem
+            => ntpSubsystem;
 
         /// <summary>
         /// The clients, as they were last set.
@@ -120,20 +129,26 @@ namespace cloud.charging.open.NTSServer.SecureShell
         #region Constructor(s)
 
         /// <summary>
-        /// The given NTS clients, as SSH logins for the given subsystem.
+        /// The given NTS clients, as SSH logins for the given subsystem(s).
         /// </summary>
         /// <param name="Clients">The clients.</param>
         /// <param name="Subsystem">The subsystem of NTS-KE over SSH.</param>
         /// <param name="Served">Whether NTS-KE over SSH is served now.</param>
         /// <param name="TimeProvider">The clock keys are held to.</param>
+        /// <param name="NTPSubsystem">The optional subsystem of NTP over SSH.</param>
+        /// <param name="NTPServed">Whether NTP over SSH is served now.</param>
         public NTSClientSSHSignIns(IEnumerable<NTSClientEntry>  Clients,
                                    String                       Subsystem,
                                    Func<Boolean>                Served,
-                                   TimeProvider?                TimeProvider = null)
+                                   TimeProvider?                TimeProvider  = null,
+                                   String?                      NTPSubsystem  = null,
+                                   Func<Boolean>?               NTPServed     = null)
         {
 
             this.Subsystem     = Subsystem;
             this.served        = Served;
+            this.ntpSubsystem  = NTPSubsystem;
+            this.ntpServed     = NTPServed ?? (() => false);
             this.timeProvider  = TimeProvider ?? System.TimeProvider.System;
 
             Set(Clients);
@@ -198,7 +213,8 @@ namespace cloud.charging.open.NTSServer.SecureShell
 
         /// <summary>
         /// What the key's own line confines the session to - from= above all.
-        /// The node confines it to the key exchange besides, whatever this says.
+        /// The node confines it to the permitted subsystems besides, whatever
+        /// this says.
         /// </summary>
         public ValueTask<SshSessionRestrictions> GetRestrictionsAsync(SshPublicKeyAuthRequest  Request,
                                                                       CancellationToken        CancellationToken = default)
@@ -213,13 +229,23 @@ namespace cloud.charging.open.NTSServer.SecureShell
         #region SubsystemsFor(Username) / GroupsOf(Username)
 
         /// <summary>
-        /// NTS-KE over SSH while it is served, and nothing otherwise.
+        /// NTS-KE over SSH and/or NTP over SSH while each is served, and
+        /// nothing otherwise.
         /// </summary>
         public IReadOnlySet<String> SubsystemsFor(User_Id Username)
+        {
 
-            => served()
-                   ? new HashSet<String> { Subsystem }
-                   : new HashSet<String>();
+            var permitted = new HashSet<String>(StringComparer.Ordinal);
+
+            if (served())
+                permitted.Add(Subsystem);
+
+            if (ntpSubsystem is not null && ntpServed())
+                permitted.Add(ntpSubsystem);
+
+            return permitted;
+
+        }
 
         /// <summary>
         /// "ntsclients", which is what "group:ntsclients" in the SSH access
@@ -307,7 +333,7 @@ namespace cloud.charging.open.NTSServer.SecureShell
                                     Boolean  Saying)
         {
 
-            if (!served())
+            if (!served() && !(ntpSubsystem is not null && ntpServed()))
                 return "NTS-KE over SSH is switched off";
 
             if (!clients.TryGetValue(Name, out var client))

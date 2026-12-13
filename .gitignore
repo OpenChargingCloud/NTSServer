@@ -275,6 +275,7 @@ known-servers.json
 /accounts/
 /certificates/
 /logs/
+/ssh/
 
 # What a test run leaves behind.
 TestResults/

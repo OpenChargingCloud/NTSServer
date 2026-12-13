@@ -23,6 +23,7 @@ const keyOf = (Name: string) => `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${Name} ${
 const none = { served: 0, refused: 0, cookies: 0, lastServed: null, lastRefused: null };
 
 let enabled  = true;
+let ntp      = false;
 let clients: Entry[] = [];
 let activities: Record<string, unknown> = {};
 let accounts: unknown[] = [];
@@ -31,10 +32,13 @@ function ssh(): Record<string, unknown> {
 
     return {
         enabled,
-        served:     enabled,
-        subsystem:  'ntske/1@open.charging.cloud',
-        url:        'ssh://192.168.1.2:22361',
-        hostKey:    'SHA256:host',
+        served:        enabled,
+        subsystem:     'ntske/1@open.charging.cloud',
+        ntp,
+        ntpServed:     ntp,
+        ntpSubsystem:  'ntp@open.charging.cloud',
+        url:           'ssh://192.168.1.2:22361',
+        hostKey:       'SHA256:host',
         clients:    clients.map(client => ({
                         name:      client.name,
                         enabled:   client.enabled,
@@ -57,12 +61,13 @@ function ntsServer({ method, path, body }: Asked): unknown {
 
     if (method === 'PUT') {
 
-        const change = body as { enabled?: boolean; clients?: Entry[] };
+        const change = body as { enabled?: boolean; ntp?: boolean; clients?: Entry[] };
 
         if (change.clients?.some(client => client.keys.some(key => !key.startsWith('ssh-'))))
             return refused(400, 'That is no authorized_keys line.');
 
         enabled = change.enabled ?? enabled;
+        ntp     = change.ntp     ?? ntp;
         clients = change.clients ?? clients;
 
     }
@@ -71,8 +76,8 @@ function ntsServer({ method, path, body }: Asked): unknown {
 
 }
 
-function puts(): { enabled?: boolean; clients?: Entry[] }[] {
-    return asked.filter(one => one.method === 'PUT').map(one => one.body as { enabled?: boolean; clients?: Entry[] });
+function puts(): { enabled?: boolean; ntp?: boolean; clients?: Entry[] }[] {
+    return asked.filter(one => one.method === 'PUT').map(one => one.body as { enabled?: boolean; ntp?: boolean; clients?: Entry[] });
 }
 
 
@@ -170,9 +175,10 @@ describe('the NTS clients', () => {
 
     });
 
-    it('switches NTS-KE over SSH off, and says it is off', async () => {
+    it('switches NTS-KE over SSH off and NTP over SSH on', async () => {
 
         enabled = true;
+        ntp     = false;
         clients = [];
 
         const root = await open(ntsClientsPage, '/ntsServer/clients', [ 'timeserver:read', 'timeserver:edit' ],
@@ -184,6 +190,15 @@ describe('the NTS clients', () => {
 
         assert.deepEqual(puts(), [ { enabled: false } ]);
         assert.match(root.querySelector('#switch-ssh')!.textContent!, /Switch NTS-KE over SSH on/);
+
+        root.querySelector<HTMLButtonElement>('#switch-ssh-ntp')!.click();
+
+        await until(() => /served/.test(root.querySelector('#ssh-ntp-served')!.textContent!), 'NTP over SSH was not drawn as served');
+
+        assert.deepEqual(puts(), [ { enabled: false }, { ntp: true } ]);
+        assert.match(root.querySelector('#switch-ssh-ntp')!.textContent!, /Switch NTP over SSH off/);
+
+        ntp = false;
 
     });
 
@@ -197,7 +212,7 @@ describe('the NTS clients', () => {
 
         assert.match(root.querySelector('.notice')!.textContent!, /may look at the NTS clients but not change them/);
 
-        for (const button of root.querySelectorAll<HTMLButtonElement>('#switch-ssh, button[data-switch], button[data-remove], button[data-remove-key], #add-client button[type="submit"]'))
+        for (const button of root.querySelectorAll<HTMLButtonElement>('#switch-ssh, #switch-ssh-ntp, button[data-switch], button[data-remove], button[data-remove-key], #add-client button[type="submit"]'))
             assert.equal(button.disabled, true, `${button.outerHTML} can be pressed`);
 
     });

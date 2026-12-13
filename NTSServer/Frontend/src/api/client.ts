@@ -63,6 +63,9 @@ export type CertificateStore = NodeCertificateStore<CertificateKind>;
 /** Where the time handed out comes from: this machine's clock, or a group of upstream NTS servers. */
 export type TimeSource = 'local' | 'upstream';
 
+/** Who may ask for NTP interleaved transmit timestamps (RFC 9769). */
+export type InterleavedMode = 'everyone' | 'authenticatedOnly' | 'disabled';
+
 /** What the answers say of the clock handed out (RFC 5905 § 7.3). */
 export interface ClockDescription {
     stratum:           number;
@@ -123,16 +126,18 @@ export interface UpstreamStatus {
 
 /** The certificate NTS-KE over TLS shows. */
 export interface NTSKEIdentity {
-    subject:      string;
-    names:        string[];
+    subject:         string;
+    names:           string[];
     /** The SHA-256 fingerprint of the certificate, in hex, as a client pins it. */
-    fingerprint:  string;
-    notAfter:     string;
+    fingerprint:     string;
+    notAfter:        string;
     /** Where it came from, as a sentence says it. */
-    source:       string;
-    selfSigned:   boolean;
+    source:          string;
+    selfSigned:      boolean;
+    /** How many intermediate CA certificates accompany the leaf in TLS handshakes. */
+    intermediates?:  number;
     /** The certificate alone, in PEM - never the key. */
-    pem:          string;
+    pem:             string;
 }
 
 /**
@@ -214,12 +219,17 @@ export interface TimeServerStatus {
     /** Whether a server runs and answers: in upstream mode, not before the first time and not after the holdover. */
     serving:       boolean;
     servingSince:  string | null;
-    /** How often the server was made: anew whenever the description of the clock changes. */
+    /** How often the server was made: anew where its ports, address or settings changed, or after holdover. */
     generations:   number;
     listen:        string;
-    ntsKE:         { port: number; tls: NTSKEIdentity };
-    ntp:           { port: number; advertised: string | null };
-    ssh:           { enabled: boolean; served: boolean; subsystem: string; url: string | null; hostKey: string | null;
+    ntsKE:         { enabled?: boolean; port: number; tls: NTSKEIdentity };
+    ntp:           { port: number; advertised: string | null; plainNTP?: boolean; ntpv5?: boolean; interleavedMode?: InterleavedMode };
+    ntpOverTLS?:   { enabled: boolean; port: number | null; clientCertificates: boolean; idleTimeoutSeconds: number };
+    rateLimit?:    boolean;
+    access?:       { everyone: boolean; allow: string[]; deny: string[] };
+    ssh:           { enabled: boolean; served: boolean; subsystem: string;
+                     ntp?: boolean; ntpServed?: boolean; ntpSubsystem?: string;
+                     url: string | null; hostKey: string | null;
                      clients: { name: string; enabled: boolean; keys: number; activity: SSHActivity }[];
                      accounts: SSHAccount[] };
     /** The master keys of the cookies, oldest first. None while nothing is answered. */
@@ -261,18 +271,23 @@ export interface NTSClient {
     activity:  SSHActivity;
 }
 
-/** NTS-KE over SSH and the NTS clients: GET and PUT /ntsServer/ssh. */
+/** NTS-KE (and NTP) over SSH and the NTS clients: GET and PUT /ntsServer/ssh. */
 export interface KeyExchangeOverSSH {
-    enabled:    boolean;
-    /** Whether it is served now: switched on, and the node's SSH server runs. */
-    served:     boolean;
-    subsystem:  string;
-    url:        string | null;
+    enabled:        boolean;
+    /** Whether NTS-KE over SSH is served now: switched on, and the node's SSH server runs. */
+    served:         boolean;
+    subsystem:      string;
+    /** Whether NTP over SSH (subsystem "ntp@open.charging.cloud") is switched on. */
+    ntp?:           boolean;
+    /** Whether NTP over SSH is served now. */
+    ntpServed?:     boolean;
+    ntpSubsystem?:  string;
+    url:            string | null;
     /** The host key a client holds the server to. */
-    hostKey:    string | null;
-    clients:    NTSClient[];
+    hostKey:        string | null;
+    clients:        NTSClient[];
     /** The accounts of the node that made key exchanges over SSH. */
-    accounts:   SSHAccount[];
+    accounts:       SSHAccount[];
 }
 
 /** One NTS client as it is sent: its keys as authorized_keys lines. */
@@ -299,18 +314,46 @@ export interface UpstreamSettings {
     holdoverMinutes:  number;
 }
 
+/** Per-client token-bucket parameters when rate limiting is switched on (RFC 8633). */
+export interface RateLimiterSettings {
+    minimumIntervalSeconds:  number;
+    burst:                   number;
+    kissIntervalSeconds:     number;
+    maxKissesPerSecond:      number;
+}
+
+/** Which client IP addresses or CIDR networks may reach the time server (RFC 8633 § 5.1). */
+export interface AccessListSettings {
+    allow:  string[];
+    deny:   string[];
+}
+
+/** NTP over TLS 1.3 (BSI TR-03109-5 § 7). */
+export interface NTPOverTLSSettings {
+    port:                number | null;
+    clientCertificates:  boolean;
+    idleTimeoutSeconds:  number;
+}
+
 /** The "ntsServer" section as it is in effect - the switches of this start included. */
 export interface TimeServerSettings {
-    listen:      string;
-    ntsKEPort:   number;
-    ntpPort:     number;
-    hostname:    string | null;
-    ntpServer:   string | null;
-    timeSource:  TimeSource;
-    local:       LocalClockSettings;
-    upstream:    UpstreamSettings;
-    rateLimit:   boolean;
-    ssh:         { enabled: boolean; clients: NTSClientEntry[] };
+    listen:            string;
+    ntsKEOverTLS?:     boolean;
+    ntsKEPort:         number;
+    ntpPort:           number;
+    plainNTP?:         boolean;
+    ntpv5?:            boolean;
+    interleavedMode?:  InterleavedMode;
+    hostname:          string | null;
+    ntpServer:         string | null;
+    timeSource:        TimeSource;
+    local:             LocalClockSettings;
+    upstream:          UpstreamSettings;
+    rateLimit:         boolean;
+    rateLimiter?:      RateLimiterSettings;
+    access?:           AccessListSettings;
+    ntpOverTLS?:       NTPOverTLSSettings;
+    ssh:               { enabled: boolean; ntp?: boolean; clients: NTSClientEntry[] };
 }
 
 /**
@@ -319,15 +362,22 @@ export interface TimeServerSettings {
  * effect is changed and saved.
  */
 export interface TimeServerSettingsChange {
-    listen?:      string | null;
-    ntsKEPort?:   number | null;
-    ntpPort?:     number | null;
-    hostname?:    string | null;
-    ntpServer?:   string | null;
-    timeSource?:  TimeSource;
-    local?:       { [K in keyof LocalClockSettings]?: LocalClockSettings[K] | null };
-    upstream?:    { [K in keyof UpstreamSettings]?:   UpstreamSettings[K]   | null };
-    rateLimit?:   boolean;
+    listen?:           string | null;
+    ntsKEOverTLS?:     boolean;
+    ntsKEPort?:        number | null;
+    ntpPort?:          number | null;
+    plainNTP?:         boolean;
+    ntpv5?:            boolean;
+    interleavedMode?:  InterleavedMode;
+    hostname?:         string | null;
+    ntpServer?:        string | null;
+    timeSource?:       TimeSource;
+    local?:            { [K in keyof LocalClockSettings]?:  LocalClockSettings[K]  | null };
+    upstream?:         { [K in keyof UpstreamSettings]?:    UpstreamSettings[K]    | null };
+    rateLimit?:        boolean;
+    rateLimiter?:      { [K in keyof RateLimiterSettings]?: RateLimiterSettings[K] | null };
+    access?:           AccessListSettings | null;
+    ntpOverTLS?:       { [K in keyof NTPOverTLSSettings]?:  NTPOverTLSSettings[K]  | null };
 }
 
 /** What a change came to: the settings in effect now, what changed - "ntpPort", "upstream.group" - and what whoever changed it has to know. */
@@ -337,9 +387,10 @@ export interface TimeServerSettingsChanged {
     notes:     string[];
 }
 
-/** What a change of NTS-KE over SSH sends: what it changes, and nothing else. */
+/** What a change of NTS-KE / NTP over SSH sends: what it changes, and nothing else. */
 export interface SSHChange {
     enabled?:  boolean;
+    ntp?:      boolean;
     clients?:  NTSClientEntry[];
 }
 

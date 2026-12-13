@@ -58,14 +58,15 @@ namespace cloud.charging.open.NTSServer
         public const String  TimeServer   = "timeserver";
 
         /// <summary>
-        /// NTS-KE over SSH: run, the key exchange of the SSH subsystem
-        /// "ntske/1@open.charging.cloud", by an account of this node signed in
-        /// with one of its SSH keys.
+        /// NTS-KE (and, where switched on, NTP) over SSH: run, the key exchange
+        /// of the SSH subsystem "ntske/1@open.charging.cloud" and NTP queries on
+        /// "ntp@open.charging.cloud", by an account of this node signed in with
+        /// one of its SSH keys.
         /// </summary>
         /// <remarks>
         /// For an account. A machine that is nothing but an NTS client is
         /// better one of the NTS clients of the "ntsServer" section, which the
-        /// node confines to the key exchange - no command line, no SFTP.
+        /// node confines to those time subsystems - no command line, no SFTP.
         /// </remarks>
         public const String  KeyExchange  = "ntske";
 

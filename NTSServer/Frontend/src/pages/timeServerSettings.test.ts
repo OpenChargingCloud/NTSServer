@@ -17,16 +17,23 @@ const { timeServerSettingsPage } = await import('./timeServerSettings.ts');
 function settingsOf(): Record<string, unknown> {
 
     return {
-        listen:      '0.0.0.0',
-        ntsKEPort:   4460,
-        ntpPort:     123,
-        hostname:    'time.lan',
-        ntpServer:   null,
-        timeSource:  'local',
-        local:       { stratum: 1, referenceId: 'LOCL', rootDispersionMs: null },
-        upstream:    { group: 'legal', pollSeconds: 64, stepThresholdMs: 128, maxSlewPPM: 500, holdoverMinutes: 60 },
-        rateLimit:   false,
-        ssh:         { enabled: true, clients: [] }
+        listen:           '0.0.0.0',
+        ntsKEOverTLS:     true,
+        ntsKEPort:        4460,
+        ntpPort:          123,
+        plainNTP:         true,
+        ntpv5:            false,
+        interleavedMode:  'everyone',
+        hostname:         'time.lan',
+        ntpServer:        null,
+        timeSource:       'local',
+        local:            { stratum: 1, referenceId: 'LOCL', rootDispersionMs: null },
+        upstream:         { group: 'legal', pollSeconds: 64, stepThresholdMs: 128, maxSlewPPM: 500, holdoverMinutes: 60 },
+        rateLimit:        false,
+        rateLimiter:      { minimumIntervalSeconds: 2, burst: 8, kissIntervalSeconds: 30, maxKissesPerSecond: 4 },
+        access:           { allow: [], deny: [] },
+        ntpOverTLS:       { port: null, clientCertificates: false, idleTimeoutSeconds: 30 },
+        ssh:              { enabled: true, ntp: false, clients: [] }
     };
 
 }
@@ -110,6 +117,39 @@ describe('the settings of the time server', () => {
         await until(() => puts().length === 1, 'nothing was sent');
 
         assert.equal(puts()[0]!['timeSource'], 'upstream');
+
+    });
+
+    it('sends protocol toggles, NTP over TLS, rate limiter and network access lists', async () => {
+
+        settings = settingsOf();
+
+        const root = await open(timeServerSettingsPage, '/ntsServer/settings', [ 'timeserver:read', 'timeserver:edit' ],
+                                ntsServer, root => root.querySelector('#settings') !== null);
+
+        change(field<HTMLInputElement>(root, '#settings', 'plainNTP'), false);
+        change(field<HTMLInputElement>(root, '#settings', 'ntpv5'), true);
+        const interleaved = field<HTMLSelectElement>(root, '#settings', 'interleavedMode');
+        interleaved.value = 'authenticatedOnly';
+
+        type(field(root, '#settings', 'ntpOverTLSPort'), '4461');
+        change(field<HTMLInputElement>(root, '#settings', 'ntpOverTLSClientCertificates'), true);
+
+        type(field<HTMLTextAreaElement>(root, '#settings', 'accessAllow'), '192.168.1.0/24, fd00::/64');
+        type(field<HTMLTextAreaElement>(root, '#settings', 'accessDeny'),  '10.0.0.0/8');
+
+        submit(root, '#settings');
+
+        await until(() => puts().length === 1, 'nothing was sent');
+
+        const sent = puts()[0]!;
+
+        assert.equal(sent['plainNTP'],        false);
+        assert.equal(sent['ntpv5'],           true);
+        assert.equal(sent['interleavedMode'], 'authenticatedOnly');
+        assert.deepEqual(sent['ntpOverTLS'],  { port: 4461, clientCertificates: true, idleTimeoutSeconds: 30 });
+        assert.deepEqual(sent['access'],      { allow: [ '192.168.1.0/24', 'fd00::/64' ], deny: [ '10.0.0.0/8' ] });
+        assert.deepEqual(sent['rateLimiter'], { minimumIntervalSeconds: 2, burst: 8, kissIntervalSeconds: 30, maxKissesPerSecond: 4 });
 
     });
 

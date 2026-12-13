@@ -44,9 +44,10 @@ namespace cloud.charging.open.NTSServer
 
     /// <summary>
     /// The Norn NTS server that answers: NTS-KE over TLS 1.3 on its TCP port,
-    /// NTP and NTP+NTS on its UDP port, and NTS-KE over SSH handed to it by
-    /// the node's SSH server - and the one place that makes it, starts it and
-    /// makes it anew.
+    /// NTP and NTP+NTS (NTPv4 and, where enabled, NTPv5) on its UDP port,
+    /// NTP over TLS on its optional TCP port, and NTS-KE and NTP over SSH
+    /// handed to it by the node's SSH server - and the one place that makes it,
+    /// starts it and makes it anew.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -76,12 +77,17 @@ namespace cloud.charging.open.NTSServer
         /// <summary>
         /// The UDP port of NTP, as a sentence says it.
         /// </summary>
-        public static readonly NodePort  NTPPort     = new ("The NTP server");
+        public static readonly NodePort  NTPPort         = new ("The NTP server");
 
         /// <summary>
         /// The TCP port of NTS-KE, as a sentence says it.
         /// </summary>
-        public static readonly NodePort  NTSKEPort   = new ("NTS-KE over TLS");
+        public static readonly NodePort  NTSKEPort       = new ("NTS-KE over TLS");
+
+        /// <summary>
+        /// The TCP port of NTP over TLS (BSI TR-03109-5 § 7), as a sentence says it.
+        /// </summary>
+        public static readonly NodePort  NTPOverTLSPort  = new ("NTP over TLS");
 
         /// <summary>
         /// The file the master keys of the cookies are kept in, beside the TLS identity.
@@ -117,7 +123,7 @@ namespace cloud.charging.open.NTSServer
         public ClockDescription?   Description   { get; private set; }
 
         /// <summary>
-        /// The certificate NTS-KE over TLS shows.
+        /// The certificate NTS-KE over TLS and NTP over TLS show.
         /// </summary>
         public NTSKETLSIdentity    Identity      { get; private set; }
 
@@ -130,6 +136,12 @@ namespace cloud.charging.open.NTSServer
         /// Where the master keys of the cookies are kept, or null for in memory only.
         /// </summary>
         public String?             MasterKeysFile { get; }
+
+        /// <summary>
+        /// Judges client certificates presented on NTP-over-TLS connections when
+        /// <see cref="NTPOverTLSSettings.ClientCertificates"/> is switched on.
+        /// </summary>
+        public RemoteTLSClientCertificateValidationHandler<NornNTSServer>?  ClientCertificateValidator  { get; set; }
 
         /// <summary>
         /// The sockets somebody else bound for a port - systemd, for a .socket
@@ -211,23 +223,26 @@ namespace cloud.charging.open.NTSServer
         /// <param name="Log">Where what happens is written.</param>
         /// <param name="MasterKeysFile">Where the master keys of the cookies are kept, in a directory that is the owner's alone; null for in memory only.</param>
         /// <param name="SigningKeysFile">Where the keys the responses are signed with are kept, in that directory as well; null for in memory only.</param>
-        public TimeServerHost(TimeServerSettings  Settings,
-                              ServedClock         Clock,
-                              NTSKETLSIdentity    Identity,
-                              DNSClient           DNSClient,
-                              EventLog            Log,
-                              String?             MasterKeysFile    = null,
-                              String?             SigningKeysFile   = null)
+        /// <param name="ClientCertificateValidator">Judges client certificates presented on NTP over TLS when mTLS is enabled.</param>
+        public TimeServerHost(TimeServerSettings                                           Settings,
+                              ServedClock                                                  Clock,
+                              NTSKETLSIdentity                                             Identity,
+                              DNSClient                                                    DNSClient,
+                              EventLog                                                     Log,
+                              String?                                                      MasterKeysFile              = null,
+                              String?                                                      SigningKeysFile             = null,
+                              RemoteTLSClientCertificateValidationHandler<NornNTSServer>?  ClientCertificateValidator  = null)
         {
 
-            this.Settings        = Settings;
-            this.Clock           = Clock;
-            this.Identity        = Identity;
-            this.dnsClient       = DNSClient;
-            this.log             = Log;
-            this.AdvertisedNTP   = AdvertisedNTPOf(Settings);
-            this.MasterKeysFile  = MasterKeysFile;
-            this.SigningKeys     = SigningKeys.Load(SigningKeysFile, Clock, complaint => Log.Error(complaint, "ntsserver", "keys"));
+            this.Settings                    = Settings;
+            this.Clock                       = Clock;
+            this.Identity                    = Identity;
+            this.dnsClient                   = DNSClient;
+            this.log                         = Log;
+            this.AdvertisedNTP               = AdvertisedNTPOf(Settings);
+            this.MasterKeysFile              = MasterKeysFile;
+            this.SigningKeys                 = SigningKeys.Load(SigningKeysFile, Clock, complaint => Log.Error(complaint, "ntsserver", "keys"));
+            this.ClientCertificateValidator  = ClientCertificateValidator;
 
         }
 
@@ -274,9 +289,9 @@ namespace cloud.charging.open.NTSServer
         #region ProbePorts()
 
         /// <summary>
-        /// Whether both ports can be had now: bound and let go of at once, so
-        /// that a start that cannot have them ends there and says why - and
-        /// not a minute later, when upstream mode first has a time to hand out.
+        /// Whether every configured port can be had now: bound and let go of at
+        /// once, so that a start that cannot have them ends there and says why -
+        /// and not a minute later, when upstream mode first has a time to hand out.
         /// </summary>
         /// <exception cref="PortUnavailableException">Where one cannot be had.</exception>
         public void ProbePorts()
@@ -285,11 +300,20 @@ namespace cloud.charging.open.NTSServer
             var address = ListenAddress();
 
             // A port held by sockets somebody else bound is had already.
-            if (HandedOverSockets(Settings.NTPPort,   SocketType.Dgram). Count == 0)
-                Probe(address, SocketType.Dgram,  ProtocolType.Udp, Settings.NTPPort,   NTPPort);
+            if (HandedOverSockets(Settings.NTPPort, SocketType.Dgram).Count == 0)
+                Probe(address, SocketType.Dgram, ProtocolType.Udp, Settings.NTPPort, NTPPort);
 
-            if (HandedOverSockets(Settings.NTSKEPort, SocketType.Stream).Count == 0)
+            if (Settings.NTSKEOverTLS &&
+                HandedOverSockets(Settings.NTSKEPort, SocketType.Stream).Count == 0)
+            {
                 Probe(address, SocketType.Stream, ProtocolType.Tcp, Settings.NTSKEPort, NTSKEPort);
+            }
+
+            if (Settings.NTPOverTLS.Port is IPPort ntpOverTLSPort &&
+                HandedOverSockets(ntpOverTLSPort, SocketType.Stream).Count == 0)
+            {
+                Probe(address, SocketType.Stream, ProtocolType.Tcp, ntpOverTLSPort, NTPOverTLSPort);
+            }
 
         }
 
@@ -381,8 +405,9 @@ namespace cloud.charging.open.NTSServer
 
         /// <summary>
         /// Listen as the given settings say from now on - another address, other
-        /// ports, another NTP server named in the key exchange, rate limiting on
-        /// or off - by a server made anew where one is wanted.
+        /// ports, other protocols, another NTP server named in the key exchange,
+        /// rate limiting or access lists changed - by a server made anew where
+        /// one is wanted.
         /// </summary>
         /// <remarks>
         /// Where the new ports cannot be had, everything stays as it was, the
@@ -450,8 +475,9 @@ namespace cloud.charging.open.NTSServer
 
         /// <summary>
         /// Show another certificate from now on: the server that runs shows it
-        /// from the next key exchange on, and is not made anew for it - a key
-        /// exchange under way ends under the certificate it began with.
+        /// (with its intermediate chain) from the next handshake on, and is not
+        /// made anew for it - a handshake under way ends under the certificate
+        /// it began with.
         /// </summary>
         /// <exception cref="ArgumentException">A key that is not the certificate's: the certificate before is still shown.</exception>
         public async Task RenewIdentityAsync(NTSKETLSIdentity Identity)
@@ -462,12 +488,16 @@ namespace cloud.charging.open.NTSServer
             try
             {
 
-                if (Identity.Fingerprint == this.Identity.Fingerprint)
+                if (Identity.Fingerprint == this.Identity.Fingerprint &&
+                    Identity.Chain.Count == this.Identity.Chain.Count)
+                {
                     return;
+                }
 
                 server?.RenewTLSIdentity(Identity.Certificate,
                                          Identity.PrivateKey,
-                                         Identity.Subject);
+                                         Identity.Subject,
+                                         Identity.Chain);
 
                 this.Identity = Identity;
 
@@ -618,7 +648,7 @@ namespace cloud.charging.open.NTSServer
 
         #endregion
 
-        #region ServeSSHSubsystemAsync(Context, CancellationToken)
+        #region ServeSSHSubsystemAsync / ServeNTPOverSSHAsync
 
         /// <summary>
         /// One key exchange over SSH, answered by the server running now - or
@@ -630,6 +660,17 @@ namespace cloud.charging.open.NTSServer
 
             => server is NornNTSServer current
                    ? current.ServeSSHSubsystemAsync(Context, CancellationToken)
+                   : ValueTask.CompletedTask;
+
+        /// <summary>
+        /// One NTP-over-SSH channel (subsystem "ntp@open.charging.cloud"),
+        /// answered by the server running now - or ended at once where none runs.
+        /// </summary>
+        public ValueTask ServeNTPOverSSHAsync(SshSubsystemContext  Context,
+                                              CancellationToken    CancellationToken)
+
+            => server is NornNTSServer current
+                   ? current.ServeNTPOverSSHAsync(Context, CancellationToken)
                    : ValueTask.CompletedTask;
 
         #endregion
@@ -705,49 +746,66 @@ namespace cloud.charging.open.NTSServer
             if (Description is null)
                 return "the clock is not described";
 
-            var description   = Description;
-            var ntpSockets    = HandedOverSockets(Settings.NTPPort,   SocketType.Dgram);
-            var ntskeSockets  = HandedOverSockets(Settings.NTSKEPort, SocketType.Stream);
+            var description        = Description;
+            var ntpSockets         = HandedOverSockets(Settings.NTPPort, SocketType.Dgram);
+            var ntskeSockets       = Settings.NTSKEOverTLS
+                                         ? HandedOverSockets(Settings.NTSKEPort, SocketType.Stream)
+                                         : [];
+            var ntpOverTLSSockets  = Settings.NTPOverTLS.Port is IPPort configuredTLSPort
+                                         ? HandedOverSockets(configuredTLSPort, SocketType.Stream)
+                                         : [];
 
             var made = new NornNTSServer(
-                           Description:                   I18NString.Create("The NTS server of this node"),
-                           NTSKEPort:                     Settings.NTSKEPort,
-                           NTSPort:                       Settings.NTPPort,
-                           ExternalURLs:                  AdvertisedNTP is URL advertised ? [ advertised ] : null,
-                           DNSClient:                     dnsClient,
-                           ListenIPAddress:               Settings.Listen,
-                           EnableDualStack:               true,
+                           Description:                           I18NString.Create("The NTS server of this node"),
+                           NTSKEOverTLS:                          Settings.NTSKEOverTLS,
+                           NTSKEPort:                             Settings.NTSKEPort,
+                           NTSPort:                               Settings.NTPPort,
+                           PlainNTP:                              Settings.PlainNTP,
+                           NTPv5:                                 Settings.NTPv5Support,
+                           InterleavedMode:                       Settings.InterleavedMode,
+                           ExternalURLs:                          AdvertisedNTP is URL advertised ? [ advertised ] : null,
+                           DNSClient:                             dnsClient,
+                           ListenIPAddress:                       Settings.Listen,
+                           EnableDualStack:                       true,
 
                            // Kept in a file, so that the cookies the clients hold
                            // outlive a restart of this program - and the server
                            // made anew for other ports, address or settings.
                            // Every server made reads the keys the one before it
                            // wrote.
-                           MasterKeysFilePath:            MasterKeysFile,
+                           MasterKeysFilePath:                    MasterKeysFile,
 
                            // Kept here, as Norn keeps them only while one server
                            // runs: a client that learnt a public key from a key
                            // exchange goes on checking its responses by it.
-                           KeyPairs:                      SigningKeys.All,
-                           PublicKeyLeadTime:             SigningKeys.LeadTime,
+                           KeyPairs:                              SigningKeys.All,
+                           PublicKeyLeadTime:                     SigningKeys.LeadTime,
 
-                           TLSCertificate:                Identity.Certificate,
-                           TLSPrivateKey:                 Identity.PrivateKey,
-                           TLSServerSubjectName:          Identity.Subject,
-                           Stratum:                       description.Stratum,
-                           ReferenceIdentifier:           description.ReferenceId,
-                           RootDelay:                     description.RootDelay,
-                           RootDispersion:                description.RootDispersion,
-                           LeapIndicator:                 description.LeapIndicator,
-                           RateLimiter:                   Settings.RateLimit
-                                                              ? new NTPRateLimiter(TimeProvider: Clock)
-                                                              : null,
-                           TimeProvider:                  Clock,
+                           TLSCertificate:                        Identity.Certificate,
+                           TLSPrivateKey:                         Identity.PrivateKey,
+                           TLSServerSubjectName:                  Identity.Subject,
+                           TLSCertificateChain:                   Identity.Chain,
+                           Stratum:                               description.Stratum,
+                           ReferenceIdentifier:                   description.ReferenceId,
+                           RootDelay:                             description.RootDelay,
+                           RootDispersion:                        description.RootDispersion,
+                           LeapIndicator:                         description.LeapIndicator,
+                           RateLimiter:                           Settings.RateLimit
+                                                                      ? Settings.RateLimiter.ToRateLimiter(Clock)
+                                                                      : null,
+                           AccessList:                            Settings.Access.ToAccessList(),
+                           NTPOverTLSPort:                        Settings.NTPOverTLS.Port,
+                           NTPOverTLSIdleTimeout:                 Settings.NTPOverTLS.EffectiveIdleTimeout,
+                           NTPOverTLSClientCertificateValidator:  Settings.NTPOverTLS is { Port: not null, ClientCertificates: true }
+                                                                      ? ClientCertificateValidator
+                                                                      : null,
+                           TimeProvider:                          Clock,
 
                            // Answered on and never closed by the server: the
                            // next one made answers on them again.
-                           InheritedNTPSockets:           ntpSockets,
-                           InheritedNTSKESockets:         ntskeSockets
+                           InheritedNTPSockets:                   ntpSockets,
+                           InheritedNTSKESockets:                 ntskeSockets,
+                           InheritedNTPOverTLSSockets:            ntpOverTLSSockets
                        );
 
             made.OnSSHKeyExchange += Remember;
@@ -764,7 +822,9 @@ namespace cloud.charging.open.NTSServer
                 try { await made.ShutdownAsync(); } catch { }
 
                 return e is SocketException socketProblem
-                           ? $"{socketProblem.Message} ({socketProblem.SocketErrorCode}) on UDP port {Settings.NTPPort} or TCP port {Settings.NTSKEPort}."
+                           ? $"{socketProblem.Message} ({socketProblem.SocketErrorCode}) on UDP port {Settings.NTPPort}" +
+                             (Settings.NTSKEOverTLS ? $", TCP port {Settings.NTSKEPort}" : "") +
+                             (Settings.NTPOverTLS.Port is IPPort tlsPort ? $" or TCP port {tlsPort}" : "") + "."
                            : e.Message;
 
             }
@@ -773,13 +833,29 @@ namespace cloud.charging.open.NTSServer
             ServingSince  = Clock.GetUtcNow();
             Generations++;
 
-            log.Notice($"NTS-KE is answered on TCP port {Settings.NTSKEPort} (TLS 1.3, {Identity.Subject}, SHA-256 {Identity.Fingerprint}), " +
-                       $"NTP and NTP+NTS on UDP port {Settings.NTPPort}, " +
-                       (ntpSockets.Count > 0 && ntskeSockets.Count > 0
-                            ? "on the sockets systemd handed over"
-                            : ntpSockets.Count > 0 || ntskeSockets.Count > 0
-                                  ? $"on the sockets systemd handed over for {(ntpSockets.Count > 0 ? "NTP" : "NTS-KE")} and on {TimeServerSettings.TextOf(Settings.Listen)} for the other"
-                                  : $"on {TimeServerSettings.TextOf(Settings.Listen)}") +
+            var ntskeSaid = Settings.NTSKEOverTLS
+                                ? $"NTS-KE is answered on TCP port {Settings.NTSKEPort} (TLS 1.3, {Identity.Subject}, SHA-256 {Identity.Fingerprint}), "
+                                : "NTS-KE over TLS is switched off, ";
+
+            var ntpProtocols = (Settings.PlainNTP ? "NTP" : "NTP+NTS alone") +
+                               (Settings.PlainNTP ? " and NTP+NTS" : "") +
+                               (Settings.NTPv5    ? " (NTPv4 and NTPv5 draft)" : "");
+
+            var tlsNTPSaid = Settings.NTPOverTLS.Port is IPPort ntpTLSPort
+                                 ? $", NTP over TLS on TCP port {ntpTLSPort}{(Settings.NTPOverTLS.ClientCertificates ? " (client certificates required)" : "")}"
+                                 : "";
+
+            var whereSaid = Settings.NTSKEOverTLS
+                                ? ntpSockets.Count > 0 && ntskeSockets.Count > 0
+                                      ? "on the sockets systemd handed over"
+                                      : ntpSockets.Count > 0 || ntskeSockets.Count > 0
+                                            ? $"on the sockets systemd handed over for {(ntpSockets.Count > 0 ? "NTP" : "NTS-KE")} and on {TimeServerSettings.TextOf(Settings.Listen)} for the other"
+                                            : $"on {TimeServerSettings.TextOf(Settings.Listen)}"
+                                : ntpSockets.Count > 0
+                                      ? "on the sockets systemd handed over"
+                                      : $"on {TimeServerSettings.TextOf(Settings.Listen)}";
+
+            log.Notice($"{ntskeSaid}{ntpProtocols} on UDP port {Settings.NTPPort}{tlsNTPSaid}, {whereSaid}" +
                        (AdvertisedNTP is not null ? $"; the key exchange names {AdvertisedNTP} as the NTP server" : "") +
                        $". The clock is described as {description}.",
                        "ntsserver");
@@ -860,19 +936,38 @@ namespace cloud.charging.open.NTSServer
         private static NTSServerMetrics Add(NTSServerMetrics A, NTSServerMetrics B)
 
             => new (
-                   A.NTPRequestsReceived      + B.NTPRequestsReceived,
-                   A.NTPRequestsRejected      + B.NTPRequestsRejected,
-                   A.NTPRequestsRateLimited   + B.NTPRequestsRateLimited,
-                   A.NTPKissesOfDeathSent     + B.NTPKissesOfDeathSent,
-                   A.NTPRequestsInvalid       + B.NTPRequestsInvalid,
-                   A.NTPResponsesSent         + B.NTPResponsesSent,
-                   A.NTPSignedResponsesSent   + B.NTPSignedResponsesSent,
-                   A.NTPRequestFailures       + B.NTPRequestFailures,
-                   A.NTSKEConnectionsAccepted + B.NTSKEConnectionsAccepted,
-                   A.NTSKEConnectionsRejected + B.NTSKEConnectionsRejected,
-                   A.NTSKEHandshakeFailures   + B.NTSKEHandshakeFailures,
-                   A.NTSKERequestsInvalid     + B.NTSKERequestsInvalid,
-                   A.NTSKEResponsesSent       + B.NTSKEResponsesSent
+                   NTPRequestsReceived:              A.NTPRequestsReceived              + B.NTPRequestsReceived,
+                   NTPRequestsRejected:              A.NTPRequestsRejected              + B.NTPRequestsRejected,
+                   NTPRequestsRateLimited:           A.NTPRequestsRateLimited           + B.NTPRequestsRateLimited,
+                   NTPKissesOfDeathSent:             A.NTPKissesOfDeathSent             + B.NTPKissesOfDeathSent,
+                   NTPRequestsInvalid:               A.NTPRequestsInvalid               + B.NTPRequestsInvalid,
+                   NTPResponsesSent:                 A.NTPResponsesSent                 + B.NTPResponsesSent,
+                   NTPSignedResponsesSent:           A.NTPSignedResponsesSent           + B.NTPSignedResponsesSent,
+                   NTPRequestFailures:               A.NTPRequestFailures               + B.NTPRequestFailures,
+                   NTSKEConnectionsAccepted:         A.NTSKEConnectionsAccepted         + B.NTSKEConnectionsAccepted,
+                   NTSKEConnectionsRejected:         A.NTSKEConnectionsRejected         + B.NTSKEConnectionsRejected,
+                   NTSKEHandshakeFailures:           A.NTSKEHandshakeFailures           + B.NTSKEHandshakeFailures,
+                   NTSKERequestsInvalid:             A.NTSKERequestsInvalid             + B.NTSKERequestsInvalid,
+                   NTSKEResponsesSent:               A.NTSKEResponsesSent               + B.NTSKEResponsesSent,
+                   NTPRequestsDenied:                A.NTPRequestsDenied                + B.NTPRequestsDenied,
+                   NTSKEConnectionsDenied:           A.NTSKEConnectionsDenied           + B.NTSKEConnectionsDenied,
+                   NTPPlainRequestsIgnored:          A.NTPPlainRequestsIgnored          + B.NTPPlainRequestsIgnored,
+                   NTPv5RequestsReceived:            A.NTPv5RequestsReceived            + B.NTPv5RequestsReceived,
+                   NTPv5ResponsesSent:               A.NTPv5ResponsesSent               + B.NTPv5ResponsesSent,
+                   NTPv5AuthenticatedResponsesSent:  A.NTPv5AuthenticatedResponsesSent  + B.NTPv5AuthenticatedResponsesSent,
+                   NTPv5InterleavedResponsesSent:    A.NTPv5InterleavedResponsesSent    + B.NTPv5InterleavedResponsesSent,
+                   NTPv5AuthenticationNAKsSent:      A.NTPv5AuthenticationNAKsSent      + B.NTPv5AuthenticationNAKsSent,
+                   NTPOverTLSConnectionsAccepted:    A.NTPOverTLSConnectionsAccepted    + B.NTPOverTLSConnectionsAccepted,
+                   NTPOverTLSConnectionsDenied:      A.NTPOverTLSConnectionsDenied      + B.NTPOverTLSConnectionsDenied,
+                   NTPOverTLSConnectionsRejected:    A.NTPOverTLSConnectionsRejected    + B.NTPOverTLSConnectionsRejected,
+                   NTPOverTLSHandshakeFailures:      A.NTPOverTLSHandshakeFailures      + B.NTPOverTLSHandshakeFailures,
+                   NTPOverTLSRequestsReceived:       A.NTPOverTLSRequestsReceived       + B.NTPOverTLSRequestsReceived,
+                   NTPOverTLSRequestsInvalid:        A.NTPOverTLSRequestsInvalid        + B.NTPOverTLSRequestsInvalid,
+                   NTPOverTLSResponsesSent:          A.NTPOverTLSResponsesSent          + B.NTPOverTLSResponsesSent,
+                   NTPOverSSHChannelsOpened:         A.NTPOverSSHChannelsOpened         + B.NTPOverSSHChannelsOpened,
+                   NTPOverSSHChannelsRejected:       A.NTPOverSSHChannelsRejected       + B.NTPOverSSHChannelsRejected,
+                   NTPOverSSHRequestsReceived:       A.NTPOverSSHRequestsReceived       + B.NTPOverSSHRequestsReceived,
+                   NTPOverSSHProtocolErrors:         A.NTPOverSSHProtocolErrors         + B.NTPOverSSHProtocolErrors
                );
 
         #endregion
@@ -886,19 +981,38 @@ namespace cloud.charging.open.NTSServer
             var metrics = Metrics;
 
             return new JObject(
-                       new JProperty("ntpRequestsReceived",       metrics.NTPRequestsReceived),
-                       new JProperty("ntpResponsesSent",          metrics.NTPResponsesSent),
-                       new JProperty("ntpSignedResponsesSent",    metrics.NTPSignedResponsesSent),
-                       new JProperty("ntpRequestsInvalid",        metrics.NTPRequestsInvalid),
-                       new JProperty("ntpRequestsRejected",       metrics.NTPRequestsRejected),
-                       new JProperty("ntpRequestsRateLimited",    metrics.NTPRequestsRateLimited),
-                       new JProperty("ntpKissesOfDeathSent",      metrics.NTPKissesOfDeathSent),
-                       new JProperty("ntpRequestFailures",        metrics.NTPRequestFailures),
-                       new JProperty("ntsKEConnectionsAccepted",  metrics.NTSKEConnectionsAccepted),
-                       new JProperty("ntsKEConnectionsRejected",  metrics.NTSKEConnectionsRejected),
-                       new JProperty("ntsKEHandshakeFailures",    metrics.NTSKEHandshakeFailures),
-                       new JProperty("ntsKERequestsInvalid",      metrics.NTSKERequestsInvalid),
-                       new JProperty("ntsKEResponsesSent",        metrics.NTSKEResponsesSent)
+                       new JProperty("ntpRequestsReceived",              metrics.NTPRequestsReceived),
+                       new JProperty("ntpResponsesSent",                 metrics.NTPResponsesSent),
+                       new JProperty("ntpSignedResponsesSent",           metrics.NTPSignedResponsesSent),
+                       new JProperty("ntpPlainRequestsIgnored",          metrics.NTPPlainRequestsIgnored),
+                       new JProperty("ntpRequestsDenied",                metrics.NTPRequestsDenied),
+                       new JProperty("ntpRequestsInvalid",               metrics.NTPRequestsInvalid),
+                       new JProperty("ntpRequestsRejected",              metrics.NTPRequestsRejected),
+                       new JProperty("ntpRequestsRateLimited",           metrics.NTPRequestsRateLimited),
+                       new JProperty("ntpKissesOfDeathSent",             metrics.NTPKissesOfDeathSent),
+                       new JProperty("ntpRequestFailures",               metrics.NTPRequestFailures),
+                       new JProperty("ntsKEConnectionsAccepted",         metrics.NTSKEConnectionsAccepted),
+                       new JProperty("ntsKEConnectionsDenied",           metrics.NTSKEConnectionsDenied),
+                       new JProperty("ntsKEConnectionsRejected",         metrics.NTSKEConnectionsRejected),
+                       new JProperty("ntsKEHandshakeFailures",           metrics.NTSKEHandshakeFailures),
+                       new JProperty("ntsKERequestsInvalid",             metrics.NTSKERequestsInvalid),
+                       new JProperty("ntsKEResponsesSent",               metrics.NTSKEResponsesSent),
+                       new JProperty("ntpv5RequestsReceived",            metrics.NTPv5RequestsReceived),
+                       new JProperty("ntpv5ResponsesSent",               metrics.NTPv5ResponsesSent),
+                       new JProperty("ntpv5AuthenticatedResponsesSent",  metrics.NTPv5AuthenticatedResponsesSent),
+                       new JProperty("ntpv5InterleavedResponsesSent",    metrics.NTPv5InterleavedResponsesSent),
+                       new JProperty("ntpv5AuthenticationNAKsSent",      metrics.NTPv5AuthenticationNAKsSent),
+                       new JProperty("ntpOverTLSConnectionsAccepted",    metrics.NTPOverTLSConnectionsAccepted),
+                       new JProperty("ntpOverTLSConnectionsDenied",      metrics.NTPOverTLSConnectionsDenied),
+                       new JProperty("ntpOverTLSConnectionsRejected",    metrics.NTPOverTLSConnectionsRejected),
+                       new JProperty("ntpOverTLSHandshakeFailures",      metrics.NTPOverTLSHandshakeFailures),
+                       new JProperty("ntpOverTLSRequestsReceived",       metrics.NTPOverTLSRequestsReceived),
+                       new JProperty("ntpOverTLSRequestsInvalid",        metrics.NTPOverTLSRequestsInvalid),
+                       new JProperty("ntpOverTLSResponsesSent",          metrics.NTPOverTLSResponsesSent),
+                       new JProperty("ntpOverSSHChannelsOpened",         metrics.NTPOverSSHChannelsOpened),
+                       new JProperty("ntpOverSSHChannelsRejected",       metrics.NTPOverSSHChannelsRejected),
+                       new JProperty("ntpOverSSHRequestsReceived",       metrics.NTPOverSSHRequestsReceived),
+                       new JProperty("ntpOverSSHProtocolErrors",         metrics.NTPOverSSHProtocolErrors)
                    );
 
         }

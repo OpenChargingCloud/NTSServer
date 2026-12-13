@@ -20,9 +20,15 @@
 using System.Globalization;
 using System.Diagnostics.CodeAnalysis;
 
+using IPNetwork = System.Net.IPNetwork;
+
 using Newtonsoft.Json.Linq;
 
 using org.GraphDefined.Vanaheimr.Hermod;
+using org.GraphDefined.Vanaheimr.Norn.NTPv5;
+using org.GraphDefined.Vanaheimr.Norn.NTS;
+
+using cloud.charging.open.protocols.WWCP.Node.Configuration;
 
 #endregion
 
@@ -134,8 +140,103 @@ namespace cloud.charging.open.NTSServer
 
 
     /// <summary>
-    /// A machine that may make NTS key exchanges over SSH: its login name and
-    /// the authorized_keys lines it signs in with.
+    /// The parameters of the RFC 8633 § 5.4 token-bucket request rate limiter,
+    /// in effect when <see cref="TimeServerSettings.RateLimit"/> is switched on.
+    /// </summary>
+    /// <param name="MinimumInterval">The average interval between answered requests from one address (default: 2 s).</param>
+    /// <param name="Burst">How many requests one address may fire back to back after being quiet (default: 8).</param>
+    /// <param name="KissInterval">The shortest interval between two RATE kisses to the same address (default: 30 s).</param>
+    /// <param name="MaxKissesPerSecond">The ceiling on RATE kisses per second across all addresses together (default: 4).</param>
+    public sealed record RateLimiterSettings(TimeSpan  MinimumInterval     = default,
+                                             Int32     Burst               = NTPRateLimiter.DefaultBurst,
+                                             TimeSpan  KissInterval        = default,
+                                             Double    MaxKissesPerSecond  = NTPRateLimiter.DefaultMaxKissesPerSecond)
+    {
+
+        public TimeSpan  Interval
+            => MinimumInterval > TimeSpan.Zero ? MinimumInterval : NTPRateLimiter.DefaultMinimumInterval;
+
+        public Int32     EffectiveBurst
+            => Burst > 0 ? Burst : NTPRateLimiter.DefaultBurst;
+
+        public TimeSpan  Kiss
+            => KissInterval > TimeSpan.Zero ? KissInterval : NTPRateLimiter.DefaultKissInterval;
+
+        public Double    EffectiveMaxKissesPerSecond
+            => MaxKissesPerSecond >= 0 ? MaxKissesPerSecond : NTPRateLimiter.DefaultMaxKissesPerSecond;
+
+        public NTPRateLimiter ToRateLimiter(TimeProvider Clock)
+
+            => new (MinimumInterval:     Interval,
+                    Burst:               EffectiveBurst,
+                    KissInterval:        Kiss,
+                    MaxKissesPerSecond:  EffectiveMaxKissesPerSecond,
+                    TimeProvider:        Clock);
+
+        public static RateLimiterSettings Default { get; } = new ();
+
+    }
+
+
+    /// <summary>
+    /// Who may query this server over NTP, NTS-KE over TLS and NTP over TLS:
+    /// the access list of RFC 8633 § 5.1.
+    /// </summary>
+    /// <param name="Allow">The networks allowed inside networks that are denied.</param>
+    /// <param name="Deny">The networks denied.</param>
+    public sealed record AccessListSettings(IReadOnlyList<IPNetwork>  Allow,
+                                            IReadOnlyList<IPNetwork>  Deny)
+    {
+
+        public AccessListSettings()
+            : this([], [])
+        { }
+
+        public Boolean IsEveryone
+            => Allow.Count == 0 && Deny.Count == 0;
+
+        public NTPAccessList ToAccessList()
+
+            => IsEveryone
+                   ? NTPAccessList.Everyone
+                   : new NTPAccessList(Allow, Deny);
+
+        public static AccessListSettings Default { get; } = new ();
+
+    }
+
+
+    /// <summary>
+    /// NTP over TLS after BSI TR-03109-5 § 7: optional TCP listener showing the
+    /// same TLS server identity as NTS-KE over TLS, and optionally requiring
+    /// every client to present a certificate chaining to a client root of the
+    /// node's certificate store.
+    /// </summary>
+    /// <param name="Port">The TCP port NTP over TLS listens on, or null where it is not served.</param>
+    /// <param name="ClientCertificates">Whether an NTP-over-TLS client has to present a valid client certificate (mTLS).</param>
+    /// <param name="IdleTimeout">How long a connection may stay silent before the server closes it (default: 30 s).</param>
+    public sealed record NTPOverTLSSettings(IPPort?   Port                = null,
+                                            Boolean   ClientCertificates  = false,
+                                            TimeSpan  IdleTimeout         = default)
+    {
+
+        public static readonly TimeSpan DefaultIdleTimeout = TimeSpan.FromSeconds(30);
+
+        public Boolean   IsEnabled
+            => Port.HasValue;
+
+        public TimeSpan  EffectiveIdleTimeout
+            => IdleTimeout > TimeSpan.Zero ? IdleTimeout : DefaultIdleTimeout;
+
+        public static NTPOverTLSSettings Default { get; } = new ();
+
+    }
+
+
+    /// <summary>
+    /// A machine that may make NTS key exchanges (and, where enabled, NTP
+    /// queries) over SSH: its login name and the authorized_keys lines it signs
+    /// in with.
     /// </summary>
     /// <param name="Name">The login name it signs in with.</param>
     /// <param name="Keys">Its keys, each as an authorized_keys line - options such as from="10.0.0.0/8" in front of it hold as OpenSSH holds them.</param>
@@ -158,26 +259,34 @@ namespace cloud.charging.open.NTSServer
 
     /// <summary>
     /// The "ntsServer" section of the configuration file: what this time
-    /// server listens on, where its time comes from, and whom it lets make
-    /// key exchanges over SSH.
+    /// server listens on, which protocols it offers, where its time comes from,
+    /// and whom it lets in over the network and over SSH.
     /// </summary>
     /// <remarks>
     /// <code>
     /// "ntsServer": {
-    ///   "listen":     "0.0.0.0",
-    ///   "ntsKEPort":  4460,
-    ///   "ntpPort":    123,
-    ///   "hostname":   "time.lan",
-    ///   "ntpServer":  "time.lan",
-    ///   "timeSource": "local",
-    ///   "local":      { "stratum": 1, "referenceId": "LOCL" },
-    ///   "upstream":   { "group": "legal", "pollSeconds": 64 },
-    ///   "rateLimit":  false,
-    ///   "ssh":        { "enabled": true,
-    ///                   "clients": [ { "name": "cs001", "keys": [ "ssh-ed25519 AAAA... cs001" ] } ] }
+    ///   "listen":          "0.0.0.0",
+    ///   "ntsKEOverTLS":    true,
+    ///   "ntsKEPort":       4460,
+    ///   "ntpPort":         123,
+    ///   "plainNTP":        true,
+    ///   "ntpv5":           false,
+    ///   "interleavedMode": "everyone",
+    ///   "hostname":        "time.lan",
+    ///   "ntpServer":       "time.lan",
+    ///   "timeSource":      "local",
+    ///   "local":           { "stratum": 1, "referenceId": "LOCL" },
+    ///   "upstream":        { "group": "legal", "pollSeconds": 64 },
+    ///   "rateLimit":       false,
+    ///   "rateLimiter":     { "minimumIntervalSeconds": 2, "burst": 8 },
+    ///   "access":          { "allow": [], "deny": [] },
+    ///   "ntpOverTLS":      { "port": null, "clientCertificates": false, "idleTimeoutSeconds": 30 },
+    ///   "ssh":             { "enabled": true, "ntp": false,
+    ///                        "clients": [ { "name": "cs001", "keys": [ "ssh-ed25519 AAAA... cs001" ] } ] }
     /// }
     /// </code>
-    /// Everything is optional; what is left out is the default.
+    /// Everything is optional; what is left out is the default. Unknown keys in
+    /// any object and values of the wrong type are refused.
     /// </remarks>
     public sealed record TimeServerSettings
     {
@@ -200,8 +309,37 @@ namespace cloud.charging.open.NTSServer
         public static readonly IPPort  DefaultNTPPort    = IPPort.NTP;
 
         private static readonly HashSet<String> knownKeys = [
-            "listen", "ntsKEPort", "ntpPort", "hostname", "ntpServer", "timeSource",
-            "local", "upstream", "rateLimit", "ssh"
+            "listen", "ntsKEOverTLS", "ntsKEPort", "ntpPort", "plainNTP", "ntpv5", "interleavedMode",
+            "hostname", "ntpServer", "timeSource", "local", "upstream",
+            "rateLimit", "rateLimiter", "access", "ntpOverTLS", "ssh"
+        ];
+
+        private static readonly HashSet<String> knownLocalKeys = [
+            "stratum", "referenceId", "rootDispersionMs"
+        ];
+
+        private static readonly HashSet<String> knownUpstreamKeys = [
+            "group", "pollSeconds", "stepThresholdMs", "maxSlewPPM", "holdoverMinutes"
+        ];
+
+        private static readonly HashSet<String> knownRateLimiterKeys = [
+            "minimumIntervalSeconds", "burst", "kissIntervalSeconds", "maxKissesPerSecond"
+        ];
+
+        private static readonly HashSet<String> knownAccessKeys = [
+            "allow", "deny"
+        ];
+
+        private static readonly HashSet<String> knownNTPOverTLSKeys = [
+            "port", "clientCertificates", "idleTimeoutSeconds"
+        ];
+
+        private static readonly HashSet<String> knownSSHKeys = [
+            "enabled", "ntp", "clients"
+        ];
+
+        private static readonly HashSet<String> knownClientKeys = [
+            "name", "keys", "enabled"
         ];
 
         #endregion
@@ -209,26 +347,51 @@ namespace cloud.charging.open.NTSServer
         #region Properties
 
         /// <summary>
-        /// The address both listeners are bound to: every IPv4 address by
+        /// The address the listeners are bound to: every IPv4 address by
         /// default. "::" or "any" for IPv6 as well.
         /// </summary>
-        public IPAddress                     Listen       { get; init; } = IPv4Address.Any;
+        public IPAddress                     Listen           { get; init; } = IPv4Address.Any;
+
+        /// <summary>
+        /// Whether NTS-KE is served over TLS 1.3 on <see cref="NTSKEPort"/>
+        /// (default: true). False for a server whose key exchange goes over SSH
+        /// alone.
+        /// </summary>
+        public Boolean                       NTSKEOverTLS     { get; init; } = true;
 
         /// <summary>
         /// The TCP port of NTS-KE over TLS 1.3.
         /// </summary>
-        public IPPort                         NTSKEPort    { get; init; } = DefaultNTSKEPort;
+        public IPPort                        NTSKEPort        { get; init; } = DefaultNTSKEPort;
 
         /// <summary>
         /// The UDP port of NTP and NTS.
         /// </summary>
-        public IPPort                         NTPPort      { get; init; } = DefaultNTPPort;
+        public IPPort                        NTPPort          { get; init; } = DefaultNTPPort;
+
+        /// <summary>
+        /// Whether plain NTP requests without NTS authentication are answered
+        /// (default: true). False answers NTS-authenticated requests alone.
+        /// </summary>
+        public Boolean                       PlainNTP         { get; init; } = true;
+
+        /// <summary>
+        /// Whether NTPv5 (draft-ietf-ntp-ntpv5-10, plain and under NTS) is
+        /// answered alongside NTPv4 (default: false).
+        /// </summary>
+        public Boolean                       NTPv5            { get; init; }
+
+        /// <summary>
+        /// Who is answered in the RFC 9769 interleaved client/server mode
+        /// (default: everyone).
+        /// </summary>
+        public InterleavedModePolicy         InterleavedMode  { get; init; } = InterleavedModePolicy.Everyone;
 
         /// <summary>
         /// The name clients reach this server by: what the self-signed TLS
         /// identity of NTS-KE is made out to, beside the machine's own name.
         /// </summary>
-        public String?                        Hostname     { get; init; }
+        public String?                       Hostname         { get; init; }
 
         /// <summary>
         /// The NTP server the key exchange names to its clients, "host" or
@@ -237,45 +400,67 @@ namespace cloud.charging.open.NTSServer
         /// port 123; with an NTP port other than 123 and a hostname, that
         /// hostname and the port are named.
         /// </summary>
-        public String?                        NTPServer    { get; init; }
+        public String?                       NTPServer        { get; init; }
 
         /// <summary>
         /// Where the time comes from.
         /// </summary>
-        public TimeSource                     TimeSource   { get; init; } = TimeSource.Local;
+        public TimeSource                    TimeSource       { get; init; } = TimeSource.Local;
 
         /// <summary>
         /// What is said of the clock in local mode.
         /// </summary>
-        public LocalClockSettings             Local        { get; init; } = LocalClockSettings.Default;
+        public LocalClockSettings            Local            { get; init; } = LocalClockSettings.Default;
 
         /// <summary>
         /// How the upstream servers are followed in upstream mode.
         /// </summary>
-        public UpstreamSettings               Upstream     { get; init; } = UpstreamSettings.Default;
+        public UpstreamSettings              Upstream         { get; init; } = UpstreamSettings.Default;
 
         /// <summary>
-        /// Whether a client asking too often is answered with a RATE
-        /// kiss-o'-death rather than the time - RFC 8633 § 5.4, at Norn's
-        /// defaults.
+        /// Whether a client asking too often is limited and answered with a
+        /// RATE kiss-o'-death rather than the time - RFC 8633 § 5.4.
         /// </summary>
-        public Boolean                        RateLimit    { get; init; }
+        public Boolean                       RateLimit        { get; init; }
+
+        /// <summary>
+        /// The parameters of the RFC 8633 § 5.4 request rate limiter when
+        /// <see cref="RateLimit"/> is switched on.
+        /// </summary>
+        public RateLimiterSettings           RateLimiter      { get; init; } = RateLimiterSettings.Default;
+
+        /// <summary>
+        /// Who may query this server over NTP, NTS-KE over TLS and NTP over TLS
+        /// (RFC 8633 § 5.1).
+        /// </summary>
+        public AccessListSettings            Access           { get; init; } = AccessListSettings.Default;
+
+        /// <summary>
+        /// NTP over TLS after BSI TR-03109-5 § 7.
+        /// </summary>
+        public NTPOverTLSSettings            NTPOverTLS       { get; init; } = NTPOverTLSSettings.Default;
 
         /// <summary>
         /// Whether NTS-KE is also served over SSH, as the subsystem
         /// "ntske/1@open.charging.cloud" of the node's SSH server.
         /// </summary>
-        public Boolean                        SSHEnabled   { get; init; } = true;
+        public Boolean                       SSHEnabled       { get; init; } = true;
 
         /// <summary>
-        /// The machines that may make key exchanges over SSH.
+        /// Whether NTP itself is also served over SSH, as the subsystem
+        /// "ntp@open.charging.cloud" of the node's SSH server.
         /// </summary>
-        public IReadOnlyList<NTSClientEntry>  SSHClients   { get; init; } = [];
+        public Boolean                       SSHNTP           { get; init; }
+
+        /// <summary>
+        /// The machines that may make key exchanges (and NTP queries) over SSH.
+        /// </summary>
+        public IReadOnlyList<NTSClientEntry> SSHClients       { get; init; } = [];
 
         /// <summary>
         /// What this section is when the file says nothing.
         /// </summary>
-        public static TimeServerSettings      Default      { get; } = new ();
+        public static TimeServerSettings     Default          { get; } = new ();
 
         #endregion
 
@@ -286,9 +471,11 @@ namespace cloud.charging.open.NTSServer
         /// The "ntsServer" section, or the defaults where there is none.
         /// </summary>
         /// <remarks>
-        /// A key nobody knows is refused rather than passed over: a typo in
-        /// "timeSource" would otherwise be a server that quietly serves the
-        /// local clock while somebody believes it follows the PTB.
+        /// A key nobody knows - at the top or in any sub-object - or a value of
+        /// the wrong kind is refused rather than passed over: a typo in
+        /// "timeSource" or "upstream.group" would otherwise be a server that
+        /// quietly serves the wrong clock while somebody believes it follows
+        /// another.
         /// </remarks>
         /// <param name="Section">The section, or null.</param>
         /// <param name="Settings">What it says.</param>
@@ -313,22 +500,22 @@ namespace cloud.charging.open.NTSServer
                 return false;
             }
 
-            if (json.Properties().FirstOrDefault(property => !knownKeys.Contains(property.Name)) is JProperty unknown)
-            {
-                Error = $"The \"{SectionName}\" section has a key \"{unknown.Name}\" nobody knows: {String.Join(", ", knownKeys)}.";
+            if (!CheckKnownKeys(json, knownKeys, $"The \"{SectionName}\" section", out Error))
                 return false;
-            }
 
             var settings = Default;
 
             #region listen
 
-            if (json["listen"] is JToken listenToken && listenToken.Type != JTokenType.Null)
+            if (!TryReadString(json, "listen", $"the \"{SectionName}\" section", out var listenText, out Error))
+                return false;
+
+            if (listenText is not null)
             {
 
-                if (!TryParseListen(listenToken.Value<String>(), out var listen))
+                if (!TryParseListen(listenText, out var listen))
                 {
-                    Error = $"\"listen\" of the \"{SectionName}\" section is no address to listen on: '{listenToken}'. " +
+                    Error = $"\"listen\" of the \"{SectionName}\" section is no address to listen on: '{listenText}'. " +
                              "An IPv4 or IPv6 address, or \"any\" for both families.";
                     return false;
                 }
@@ -339,25 +526,56 @@ namespace cloud.charging.open.NTSServer
 
             #endregion
 
-            #region ntsKEPort / ntpPort
+            #region ntsKEOverTLS / ntsKEPort / ntpPort / plainNTP / ntpv5 / interleavedMode
 
-            if (!TryParsePort(json, "ntsKEPort", out var ntsKEPort, out Error))
+            if (!TryReadBoolean(json, "ntsKEOverTLS", settings.NTSKEOverTLS, $"the \"{SectionName}\" section", out var ntsKEOverTLS, out Error))
                 return false;
 
-            if (!TryParsePort(json, "ntpPort",   out var ntpPort,   out Error))
+            if (!TryParsePort(json, "ntsKEPort", $"the \"{SectionName}\" section", out var ntsKEPort, out Error))
                 return false;
+
+            if (!TryParsePort(json, "ntpPort",   $"the \"{SectionName}\" section", out var ntpPort,   out Error))
+                return false;
+
+            if (!TryReadBoolean(json, "plainNTP", settings.PlainNTP, $"the \"{SectionName}\" section", out var plainNTP, out Error))
+                return false;
+
+            if (!TryReadBoolean(json, "ntpv5",    settings.NTPv5,    $"the \"{SectionName}\" section", out var ntpv5,    out Error))
+                return false;
+
+            if (!TryReadString(json, "interleavedMode", $"the \"{SectionName}\" section", out var interleavedText, out Error))
+                return false;
+
+            var interleavedMode = settings.InterleavedMode;
+
+            if (interleavedText is not null)
+            {
+                if (!TryParseInterleavedMode(interleavedText, out var parsedInterleaved))
+                {
+                    Error = $"\"interleavedMode\" of the \"{SectionName}\" section is \"everyone\", \"authenticatedOnly\" or \"disabled\", not '{interleavedText}'.";
+                    return false;
+                }
+                interleavedMode = parsedInterleaved.Value;
+            }
 
             settings = settings with {
-                           NTSKEPort = ntsKEPort ?? settings.NTSKEPort,
-                           NTPPort   = ntpPort   ?? settings.NTPPort
+                           NTSKEOverTLS     = ntsKEOverTLS,
+                           NTSKEPort        = ntsKEPort ?? settings.NTSKEPort,
+                           NTPPort          = ntpPort   ?? settings.NTPPort,
+                           PlainNTP         = plainNTP,
+                           NTPv5            = ntpv5,
+                           InterleavedMode  = interleavedMode
                        };
 
             #endregion
 
             #region hostname / ntpServer
 
-            var hostname   = json.Value<String>("hostname")?.Trim();
-            var ntpServer  = json.Value<String>("ntpServer")?.Trim();
+            if (!TryReadString(json, "hostname",  $"the \"{SectionName}\" section", out var hostname,  out Error))
+                return false;
+
+            if (!TryReadString(json, "ntpServer", $"the \"{SectionName}\" section", out var ntpServer, out Error))
+                return false;
 
             if (hostname  is { Length: 0 }) hostname  = null;
             if (ntpServer is { Length: 0 }) ntpServer = null;
@@ -383,12 +601,15 @@ namespace cloud.charging.open.NTSServer
 
             #region timeSource
 
-            if (json["timeSource"] is JToken sourceToken && sourceToken.Type != JTokenType.Null)
+            if (!TryReadString(json, "timeSource", $"the \"{SectionName}\" section", out var sourceText, out Error))
+                return false;
+
+            if (sourceText is not null)
             {
 
-                if (!TryParseTimeSource(sourceToken.Value<String>(), out var timeSource))
+                if (!TryParseTimeSource(sourceText, out var timeSource))
                 {
-                    Error = $"\"timeSource\" of the \"{SectionName}\" section is \"local\" or \"upstream\", not '{sourceToken}'.";
+                    Error = $"\"timeSource\" of the \"{SectionName}\" section is \"local\" or \"upstream\", not '{sourceText}'.";
                     return false;
                 }
 
@@ -409,7 +630,13 @@ namespace cloud.charging.open.NTSServer
                     return false;
                 }
 
-                var stratum = local.Value<Int32?>("stratum") ?? LocalClockSettings.Default.Stratum;
+                if (!CheckKnownKeys(local, knownLocalKeys, $"\"local\" of the \"{SectionName}\" section", out Error))
+                    return false;
+
+                if (!TryReadInt32(local, "stratum", $"\"local\" of the \"{SectionName}\" section", out var stratumValue, out Error))
+                    return false;
+
+                var stratum = stratumValue ?? LocalClockSettings.Default.Stratum;
 
                 if (stratum is < 1 or > 15)
                 {
@@ -417,7 +644,10 @@ namespace cloud.charging.open.NTSServer
                     return false;
                 }
 
-                var referenceId = local.Value<String>("referenceId") ?? LocalClockSettings.Default.ReferenceId;
+                if (!TryReadString(local, "referenceId", $"\"local\" of the \"{SectionName}\" section", out var referenceIdValue, out Error))
+                    return false;
+
+                var referenceId = referenceIdValue ?? LocalClockSettings.Default.ReferenceId;
 
                 if (referenceId.Length is < 1 or > 4 || referenceId.Any(c => c is < ' ' or > '~'))
                 {
@@ -425,7 +655,8 @@ namespace cloud.charging.open.NTSServer
                     return false;
                 }
 
-                var rootDispersionMs = local.Value<Double?>("rootDispersionMs");
+                if (!TryReadDouble(local, "rootDispersionMs", $"\"local\" of the \"{SectionName}\" section", out var rootDispersionMs, out Error))
+                    return false;
 
                 if (rootDispersionMs is not null && (rootDispersionMs <= 0 || rootDispersionMs > 16000))
                 {
@@ -456,11 +687,19 @@ namespace cloud.charging.open.NTSServer
                     return false;
                 }
 
-                var group            = upstream.Value<String>("group")?.Trim() ?? UpstreamSettings.DefaultGroup;
-                var pollSeconds      = upstream.Value<Double?>("pollSeconds");
-                var stepThresholdMs  = upstream.Value<Double?>("stepThresholdMs");
-                var maxSlewPPM       = upstream.Value<Double?>("maxSlewPPM");
-                var holdoverMinutes  = upstream.Value<Double?>("holdoverMinutes");
+                if (!CheckKnownKeys(upstream, knownUpstreamKeys, $"\"upstream\" of the \"{SectionName}\" section", out Error))
+                    return false;
+
+                if (!TryReadString(upstream, "group",           $"\"upstream\" of the \"{SectionName}\" section", out var groupValue,      out Error) ||
+                    !TryReadDouble(upstream, "pollSeconds",     $"\"upstream\" of the \"{SectionName}\" section", out var pollSeconds,     out Error) ||
+                    !TryReadDouble(upstream, "stepThresholdMs", $"\"upstream\" of the \"{SectionName}\" section", out var stepThresholdMs, out Error) ||
+                    !TryReadDouble(upstream, "maxSlewPPM",      $"\"upstream\" of the \"{SectionName}\" section", out var maxSlewPPM,      out Error) ||
+                    !TryReadDouble(upstream, "holdoverMinutes", $"\"upstream\" of the \"{SectionName}\" section", out var holdoverMinutes, out Error))
+                {
+                    return false;
+                }
+
+                var group = groupValue ?? UpstreamSettings.DefaultGroup;
 
                 if (group.Length == 0)
                 {
@@ -508,19 +747,151 @@ namespace cloud.charging.open.NTSServer
 
             #endregion
 
-            #region rateLimit
+            #region rateLimit / rateLimiter
 
-            if (json["rateLimit"] is JToken rateToken && rateToken.Type != JTokenType.Null)
+            if (!TryReadBoolean(json, "rateLimit", settings.RateLimit, $"the \"{SectionName}\" section", out var rateLimit, out Error))
+                return false;
+
+            settings = settings with { RateLimit = rateLimit };
+
+            if (json["rateLimiter"] is JToken limiterToken && limiterToken.Type != JTokenType.Null)
             {
 
-                if (rateToken.Type != JTokenType.Boolean)
+                if (limiterToken is not JObject limiter)
                 {
-                    Error = $"\"rateLimit\" of the \"{SectionName}\" section is true or false.";
+                    Error = $"\"rateLimiter\" of the \"{SectionName}\" section is no JSON object.";
                     return false;
                 }
 
-                settings = settings with { RateLimit = rateToken.Value<Boolean>() };
+                if (!CheckKnownKeys(limiter, knownRateLimiterKeys, $"\"rateLimiter\" of the \"{SectionName}\" section", out Error))
+                    return false;
 
+                if (!TryReadDouble(limiter, "minimumIntervalSeconds", $"\"rateLimiter\" of the \"{SectionName}\" section", out var minIntervalSeconds, out Error) ||
+                    !TryReadInt32 (limiter, "burst",                  $"\"rateLimiter\" of the \"{SectionName}\" section", out var burst,              out Error) ||
+                    !TryReadDouble(limiter, "kissIntervalSeconds",    $"\"rateLimiter\" of the \"{SectionName}\" section", out var kissSeconds,        out Error) ||
+                    !TryReadDouble(limiter, "maxKissesPerSecond",     $"\"rateLimiter\" of the \"{SectionName}\" section", out var maxKisses,          out Error))
+                {
+                    return false;
+                }
+
+                if (minIntervalSeconds is not null && (minIntervalSeconds <= 0 || minIntervalSeconds > 3600))
+                {
+                    Error = $"\"rateLimiter\".\"minimumIntervalSeconds\" of the \"{SectionName}\" section is more than 0 and at most 3600.";
+                    return false;
+                }
+
+                if (burst is not null && (burst < 1 || burst > 1000))
+                {
+                    Error = $"\"rateLimiter\".\"burst\" of the \"{SectionName}\" section is from 1 to 1000.";
+                    return false;
+                }
+
+                if (kissSeconds is not null && (kissSeconds < 1 || kissSeconds > 86400))
+                {
+                    Error = $"\"rateLimiter\".\"kissIntervalSeconds\" of the \"{SectionName}\" section is from 1 to 86400.";
+                    return false;
+                }
+
+                if (maxKisses is not null && (maxKisses < 0 || maxKisses > 1000))
+                {
+                    Error = $"\"rateLimiter\".\"maxKissesPerSecond\" of the \"{SectionName}\" section is from 0 to 1000.";
+                    return false;
+                }
+
+                settings = settings with {
+                               RateLimiter = new RateLimiterSettings(
+                                                 minIntervalSeconds.HasValue ? TimeSpan.FromSeconds(minIntervalSeconds.Value) : default,
+                                                 burst            ?? NTPRateLimiter.DefaultBurst,
+                                                 kissSeconds.HasValue        ? TimeSpan.FromSeconds(kissSeconds.Value)        : default,
+                                                 maxKisses        ?? NTPRateLimiter.DefaultMaxKissesPerSecond
+                                             )
+                           };
+
+            }
+
+            #endregion
+
+            #region access
+
+            if (json["access"] is JToken accessToken && accessToken.Type != JTokenType.Null)
+            {
+
+                if (accessToken is not JObject access)
+                {
+                    Error = $"\"access\" of the \"{SectionName}\" section is no JSON object.";
+                    return false;
+                }
+
+                if (!CheckKnownKeys(access, knownAccessKeys, $"\"access\" of the \"{SectionName}\" section", out Error))
+                    return false;
+
+                if (!TryReadNetworks(access, "allow", out var allow, out Error) ||
+                    !TryReadNetworks(access, "deny",  out var deny,  out Error))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    _ = new NTPAccessList(allow, deny);
+                }
+                catch (ArgumentException e)
+                {
+                    Error = $"\"access\" of the \"{SectionName}\" section cannot be followed: {e.Message}";
+                    return false;
+                }
+
+                settings = settings with {
+                               Access = new AccessListSettings(allow, deny)
+                           };
+
+            }
+
+            #endregion
+
+            #region ntpOverTLS
+
+            if (json["ntpOverTLS"] is JToken ntpOverTLSToken && ntpOverTLSToken.Type != JTokenType.Null)
+            {
+
+                if (ntpOverTLSToken is not JObject ntpOverTLS)
+                {
+                    Error = $"\"ntpOverTLS\" of the \"{SectionName}\" section is no JSON object.";
+                    return false;
+                }
+
+                if (!CheckKnownKeys(ntpOverTLS, knownNTPOverTLSKeys, $"\"ntpOverTLS\" of the \"{SectionName}\" section", out Error))
+                    return false;
+
+                if (!TryParsePort   (ntpOverTLS, "port",                                   $"\"ntpOverTLS\" of the \"{SectionName}\" section", out var tlsPort,     out Error) ||
+                    !TryReadBoolean (ntpOverTLS, "clientCertificates", false,              $"\"ntpOverTLS\" of the \"{SectionName}\" section", out var clientCerts, out Error) ||
+                    !TryReadDouble  (ntpOverTLS, "idleTimeoutSeconds",                     $"\"ntpOverTLS\" of the \"{SectionName}\" section", out var idleSeconds, out Error))
+                {
+                    return false;
+                }
+
+                if (idleSeconds is not null && (idleSeconds < 1 || idleSeconds > 86400))
+                {
+                    Error = $"\"ntpOverTLS\".\"idleTimeoutSeconds\" of the \"{SectionName}\" section is from 1 to 86400.";
+                    return false;
+                }
+
+                settings = settings with {
+                               NTPOverTLS = new NTPOverTLSSettings(
+                                                tlsPort,
+                                                clientCerts,
+                                                idleSeconds.HasValue ? TimeSpan.FromSeconds(idleSeconds.Value) : default
+                                            )
+                           };
+
+            }
+
+            if (settings.NTPOverTLS.Port is IPPort configuredTLSPort &&
+                settings.NTSKEOverTLS &&
+                configuredTLSPort == settings.NTSKEPort)
+            {
+                Error = $"\"ntpOverTLS\".\"port\" and \"ntsKEPort\" of the \"{SectionName}\" section cannot share the same TCP port ({configuredTLSPort}).";
+                return false;
             }
 
             #endregion
@@ -536,8 +907,16 @@ namespace cloud.charging.open.NTSServer
                     return false;
                 }
 
-                var enabled  = ssh.Value<Boolean?>("enabled") ?? true;
-                var clients  = new List<NTSClientEntry>();
+                if (!CheckKnownKeys(ssh, knownSSHKeys, $"\"ssh\" of the \"{SectionName}\" section", out Error))
+                    return false;
+
+                if (!TryReadBoolean(ssh, "enabled", true,  $"\"ssh\" of the \"{SectionName}\" section", out var enabled, out Error) ||
+                    !TryReadBoolean(ssh, "ntp",     false, $"\"ssh\" of the \"{SectionName}\" section", out var sshNTP,  out Error))
+                {
+                    return false;
+                }
+
+                var clients = new List<NTSClientEntry>();
 
                 if (ssh["clients"] is JToken clientsToken && clientsToken.Type != JTokenType.Null)
                 {
@@ -568,6 +947,7 @@ namespace cloud.charging.open.NTSServer
 
                 settings = settings with {
                                SSHEnabled  = enabled,
+                               SSHNTP      = sshNTP,
                                SSHClients  = clients
                            };
 
@@ -600,7 +980,13 @@ namespace cloud.charging.open.NTSServer
                 return false;
             }
 
-            var name = json.Value<String>("name")?.Trim() ?? "";
+            if (!CheckKnownKeys(json, knownClientKeys, $"An entry of \"ssh\".\"clients\" of the \"{SectionName}\" section", out Error))
+                return false;
+
+            if (!TryReadString(json, "name", $"an entry of \"ssh\".\"clients\" of the \"{SectionName}\" section", out var rawName, out Error))
+                return false;
+
+            var name = rawName ?? "";
 
             if (!IsClientName(name))
             {
@@ -608,12 +994,21 @@ namespace cloud.charging.open.NTSServer
                 return false;
             }
 
+            if (!TryReadBoolean(json, "enabled", true, $"the NTS client '{name}'", out var enabled, out Error))
+                return false;
+
             var keys = new List<String>();
 
             if (json["keys"] is JArray keysArray)
             {
                 foreach (var keyToken in keysArray)
                 {
+
+                    if (keyToken.Type != JTokenType.String)
+                    {
+                        Error = $"A key of the NTS client '{name}' is no authorized_keys line: it is not a string.";
+                        return false;
+                    }
 
                     var line = keyToken.Value<String>()?.Trim() ?? "";
 
@@ -637,7 +1032,7 @@ namespace cloud.charging.open.NTSServer
             Client = new NTSClientEntry(
                          name,
                          keys,
-                         json.Value<Boolean?>("enabled") ?? true
+                         enabled
                      );
 
             Error  = null;
@@ -658,35 +1053,56 @@ namespace cloud.charging.open.NTSServer
         public JObject ToJSON()
 
             => new (
-                   new JProperty("listen",      TextOf(Listen)),
-                   new JProperty("ntsKEPort",   NTSKEPort.ToUInt16()),
-                   new JProperty("ntpPort",     NTPPort.  ToUInt16()),
-                   new JProperty("hostname",    Hostname),
-                   new JProperty("ntpServer",   NTPServer),
-                   new JProperty("timeSource",  TextOf(TimeSource)),
-                   new JProperty("local",       new JObject(
-                       new JProperty("stratum",            Local.Stratum),
-                       new JProperty("referenceId",        Local.ReferenceId),
-                       new JProperty("rootDispersionMs",   Local.RootDispersion?.TotalMilliseconds)
+                   new JProperty("listen",           TextOf(Listen)),
+                   new JProperty("ntsKEOverTLS",     NTSKEOverTLS),
+                   new JProperty("ntsKEPort",        NTSKEPort.ToUInt16()),
+                   new JProperty("ntpPort",          NTPPort.  ToUInt16()),
+                   new JProperty("plainNTP",         PlainNTP),
+                   new JProperty("ntpv5",            NTPv5),
+                   new JProperty("interleavedMode",  TextOf(InterleavedMode)),
+                   new JProperty("hostname",         Hostname),
+                   new JProperty("ntpServer",        NTPServer),
+                   new JProperty("timeSource",       TextOf(TimeSource)),
+                   new JProperty("local",            new JObject(
+                       new JProperty("stratum",                 Local.Stratum),
+                       new JProperty("referenceId",             Local.ReferenceId),
+                       new JProperty("rootDispersionMs",        Local.RootDispersion?.TotalMilliseconds)
                    )),
-                   new JProperty("upstream",    new JObject(
-                       new JProperty("group",              Upstream.Group),
-                       new JProperty("pollSeconds",        Upstream.Poll.TotalSeconds),
-                       new JProperty("stepThresholdMs",    Upstream.Step.TotalMilliseconds),
-                       new JProperty("maxSlewPPM",         Math.Round(Upstream.Slew * 1e6, 3)),
-                       new JProperty("holdoverMinutes",    Upstream.HoldoverTime.TotalMinutes)
+                   new JProperty("upstream",         new JObject(
+                       new JProperty("group",                   Upstream.Group),
+                       new JProperty("pollSeconds",             Upstream.Poll.TotalSeconds),
+                       new JProperty("stepThresholdMs",         Upstream.Step.TotalMilliseconds),
+                       new JProperty("maxSlewPPM",              Math.Round(Upstream.Slew * 1e6, 3)),
+                       new JProperty("holdoverMinutes",         Upstream.HoldoverTime.TotalMinutes)
                    )),
-                   new JProperty("rateLimit",   RateLimit),
-                   new JProperty("ssh",         SSHToJSON())
+                   new JProperty("rateLimit",        RateLimit),
+                   new JProperty("rateLimiter",      new JObject(
+                       new JProperty("minimumIntervalSeconds",  RateLimiter.Interval.TotalSeconds),
+                       new JProperty("burst",                   RateLimiter.EffectiveBurst),
+                       new JProperty("kissIntervalSeconds",     RateLimiter.Kiss.TotalSeconds),
+                       new JProperty("maxKissesPerSecond",      Math.Round(RateLimiter.EffectiveMaxKissesPerSecond, 3))
+                   )),
+                   new JProperty("access",           new JObject(
+                       new JProperty("allow",                   new JArray(Access.Allow.Select(network => network.ToString()))),
+                       new JProperty("deny",                    new JArray(Access.Deny. Select(network => network.ToString())))
+                   )),
+                   new JProperty("ntpOverTLS",       new JObject(
+                       new JProperty("port",                    NTPOverTLS.Port?.ToUInt16()),
+                       new JProperty("clientCertificates",      NTPOverTLS.ClientCertificates),
+                       new JProperty("idleTimeoutSeconds",      NTPOverTLS.EffectiveIdleTimeout.TotalSeconds)
+                   )),
+                   new JProperty("ssh",              SSHToJSON())
                );
 
         /// <summary>
-        /// The "ssh" of the section: whether NTS-KE is served over SSH, and to whom.
+        /// The "ssh" of the section: whether NTS-KE and NTP are served over SSH,
+        /// and to whom.
         /// </summary>
         public JObject SSHToJSON()
 
             => new (
                    new JProperty("enabled",  SSHEnabled),
+                   new JProperty("ntp",      SSHNTP),
                    new JProperty("clients",  new JArray(SSHClients.Select(client => client.ToJSON())))
                );
 
@@ -750,8 +1166,8 @@ namespace cloud.charging.open.NTSServer
         /// What "listen" says: an address, or "any" for every address of both
         /// families.
         /// </summary>
-        public static Boolean TryParseListen(String?                                Text,
-                                             out IPAddress                         Address)
+        public static Boolean TryParseListen(String?       Text,
+                                             out IPAddress Address)
         {
 
             Address = default;
@@ -784,13 +1200,43 @@ namespace cloud.charging.open.NTSServer
 
         }
 
+        /// <summary>
+        /// "everyone", "authenticatedOnly" or "disabled".
+        /// </summary>
+        public static Boolean TryParseInterleavedMode(String? Text, [NotNullWhen(true)] out InterleavedModePolicy? Policy)
+        {
+
+            Policy = (Text?.Trim().ToLowerInvariant()) switch {
+                         "everyone"           => InterleavedModePolicy.Everyone,
+                         "authenticatedonly"  => InterleavedModePolicy.AuthenticatedOnly,
+                         "authenticated"      => InterleavedModePolicy.AuthenticatedOnly,
+                         "disabled"           => InterleavedModePolicy.Disabled,
+                         "off"                => InterleavedModePolicy.Disabled,
+                         _                    => null
+                     };
+
+            return Policy.HasValue;
+
+        }
+
         public static String TextOf(TimeSource Source)
 
             => Source == TimeSource.Upstream ? "upstream" : "local";
 
+        public static String TextOf(InterleavedModePolicy Policy)
+
+            => Policy switch {
+                   InterleavedModePolicy.AuthenticatedOnly => "authenticatedOnly",
+                   InterleavedModePolicy.Disabled          => "disabled",
+                   _                                       => "everyone"
+               };
+
         public static String TextOf(IPAddress Address)
 
             => Address is IPvXAddress ? "any" : Address.ToString() ?? "";
+
+        public NTPv5Support NTPv5Support
+            => NTPv5 ? NTPv5Support.Draft : NTPv5Support.Disabled;
 
         /// <summary>
         /// Whether the given text names a host: a DNS name or an address.
@@ -895,8 +1341,205 @@ namespace cloud.charging.open.NTSServer
 
         }
 
+        private static Boolean CheckKnownKeys(JObject                           JSON,
+                                              HashSet<String>                   Allowed,
+                                              String                            Where,
+                                              [NotNullWhen(false)] out String?  Error)
+        {
+
+            if (JSON.Properties().FirstOrDefault(property => !Allowed.Contains(property.Name)) is JProperty unknown)
+            {
+                Error = $"{Where} has a key \"{unknown.Name}\" nobody knows: {String.Join(", ", Allowed)}.";
+                return false;
+            }
+
+            Error = null;
+            return true;
+
+        }
+
+        private static Boolean TryReadBoolean(JObject                           JSON,
+                                              String                            Key,
+                                              Boolean                           DefaultValue,
+                                              String                            Where,
+                                              out Boolean                       Value,
+                                              [NotNullWhen(false)] out String?  Error)
+        {
+
+            Value = DefaultValue;
+            Error = null;
+
+            if (JSON[Key] is not JToken token || token.Type == JTokenType.Null)
+                return true;
+
+            if (token.Type != JTokenType.Boolean)
+            {
+                Error = $"\"{Key}\" of {Where} is true or false, not '{token}'.";
+                return false;
+            }
+
+            Value = token.Value<Boolean>();
+            return true;
+
+        }
+
+        private static Boolean TryReadString(JObject                           JSON,
+                                             String                            Key,
+                                             String                            Where,
+                                             out String?                       Value,
+                                             [NotNullWhen(false)] out String?  Error)
+        {
+
+            Value = null;
+            Error = null;
+
+            if (JSON[Key] is not JToken token || token.Type == JTokenType.Null)
+                return true;
+
+            if (token.Type != JTokenType.String)
+            {
+                Error = $"\"{Key}\" of {Where} is text, not '{token}'.";
+                return false;
+            }
+
+            Value = token.Value<String>()?.Trim();
+            return true;
+
+        }
+
+        private static Boolean TryReadInt32(JObject                           JSON,
+                                            String                            Key,
+                                            String                            Where,
+                                            out Int32?                        Value,
+                                            [NotNullWhen(false)] out String?  Error)
+        {
+
+            Value = null;
+            Error = null;
+
+            if (JSON[Key] is not JToken token || token.Type == JTokenType.Null)
+                return true;
+
+            if (token.Type != JTokenType.Integer)
+            {
+                Error = $"\"{Key}\" of {Where} is a whole number, not '{token}'.";
+                return false;
+            }
+
+            try
+            {
+                var raw = token.Value<Int64>();
+                if (raw is < Int32.MinValue or > Int32.MaxValue)
+                {
+                    Error = $"\"{Key}\" of {Where} is out of range: '{token}'.";
+                    return false;
+                }
+                Value = (Int32) raw;
+                return true;
+            }
+            catch (Exception e)
+            {
+                Error = $"\"{Key}\" of {Where} is no whole number: {e.Message}";
+                return false;
+            }
+
+        }
+
+        private static Boolean TryReadDouble(JObject                           JSON,
+                                             String                            Key,
+                                             String                            Where,
+                                             out Double?                       Value,
+                                             [NotNullWhen(false)] out String?  Error)
+        {
+
+            Value = null;
+            Error = null;
+
+            if (JSON[Key] is not JToken token || token.Type == JTokenType.Null)
+                return true;
+
+            if (token.Type is not (JTokenType.Integer or JTokenType.Float))
+            {
+                Error = $"\"{Key}\" of {Where} is a number, not '{token}'.";
+                return false;
+            }
+
+            try
+            {
+                var raw = token.Value<Double>();
+                if (!Double.IsFinite(raw))
+                {
+                    Error = $"\"{Key}\" of {Where} is not a finite number.";
+                    return false;
+                }
+                Value = raw;
+                return true;
+            }
+            catch (Exception e)
+            {
+                Error = $"\"{Key}\" of {Where} is no number: {e.Message}";
+                return false;
+            }
+
+        }
+
+        private static Boolean TryReadNetworks(JObject                           JSON,
+                                               String                            Key,
+                                               out IReadOnlyList<IPNetwork>      Networks,
+                                               [NotNullWhen(false)] out String?  Error)
+        {
+
+            var parsed = new List<IPNetwork>();
+            Networks   = parsed;
+            Error      = null;
+
+            if (JSON[Key] is not JToken token || token.Type == JTokenType.Null)
+                return true;
+
+            if (token is not JArray array)
+            {
+                Error = $"\"access\".\"{Key}\" of the \"{SectionName}\" section is a list of IP addresses or CIDR networks.";
+                return false;
+            }
+
+            foreach (var entry in array)
+            {
+
+                if (entry.Type != JTokenType.String)
+                {
+                    Error = $"\"access\".\"{Key}\" of the \"{SectionName}\" section holds '{entry}', which is not a network string.";
+                    return false;
+                }
+
+                var text = entry.Value<String>()?.Trim() ?? "";
+
+                // IPv4-mapped IPv6 networks like "::ffff:10.0.0.0/104" are kept as
+                // parsed by IPNetwork so NTPAccessList can refuse them explicitly;
+                // a plain IPv4 or IPv6 address or canonical CIDR uses TryParseNetwork.
+                if (text.StartsWith("::ffff:", StringComparison.OrdinalIgnoreCase))
+                {
+                    Error = $"\"access\".\"{Key}\" of the \"{SectionName}\" section names '{text}', which is IPv4 written as IPv6: write it as an IPv4 address or network.";
+                    return false;
+                }
+
+                if (!WebConfiguration.TryParseNetwork(text, out var network))
+                {
+                    Error = $"\"access\".\"{Key}\" of the \"{SectionName}\" section names '{text}', which is neither an IP address nor a network such as 10.0.0.0/8 with no bits set past its prefix.";
+                    return false;
+                }
+
+                if (!parsed.Contains(network))
+                    parsed.Add(network);
+
+            }
+
+            return true;
+
+        }
+
         private static Boolean TryParsePort(JObject                           JSON,
                                             String                            Key,
+                                            String                            Where,
                                             out IPPort?                       Port,
                                             [NotNullWhen(false)] out String?  Error)
         {
@@ -904,19 +1547,35 @@ namespace cloud.charging.open.NTSServer
             Port  = null;
             Error = null;
 
-            if (JSON[Key] is not JToken token || token.Type == JTokenType.Null)
+            if (JSON[Key] is not JToken token || token.Type == JTokenTokenNull)
                 return true;
 
-            if (token.Type != JTokenType.Integer || token.Value<Int64>() is < 1 or > 65535)
+            if (token.Type != JTokenType.Integer)
             {
-                Error = $"\"{Key}\" of the \"{SectionName}\" section is a port from 1 to 65535, not '{token}'.";
+                Error = $"\"{Key}\" of {Where} is a port from 1 to 65535, not '{token}'.";
                 return false;
             }
 
-            Port = IPPort.Parse(token.Value<Int32>());
-            return true;
+            try
+            {
+                var value = token.Value<Int64>();
+                if (value is < 1 or > 65535)
+                {
+                    Error = $"\"{Key}\" of {Where} is a port from 1 to 65535, not '{token}'.";
+                    return false;
+                }
+                Port = IPPort.Parse((Int32) value);
+                return true;
+            }
+            catch (Exception e)
+            {
+                Error = $"\"{Key}\" of {Where} is a port from 1 to 65535: {e.Message}";
+                return false;
+            }
 
         }
+
+        private const JTokenType JTokenTokenNull = JTokenType.Null;
 
         #endregion
 

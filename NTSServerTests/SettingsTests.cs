@@ -21,6 +21,8 @@ using Newtonsoft.Json.Linq;
 
 using org.GraphDefined.Vanaheimr.Hermod;
 using org.GraphDefined.Vanaheimr.Hermod.SSH;
+using org.GraphDefined.Vanaheimr.Norn.NTP;
+using org.GraphDefined.Vanaheimr.Norn.NTS;
 
 #endregion
 
@@ -42,9 +44,16 @@ namespace cloud.charging.open.NTSServer.Tests
             Assert.That(TimeServerSettings.TryParse(null, out var settings, out var error), Is.True, error);
 
             Assert.That(settings!.TimeSource,          Is.EqualTo(TimeSource.Local));
+            Assert.That(settings.NTSKEOverTLS,         Is.True);
             Assert.That(settings.NTSKEPort.ToUInt16(), Is.EqualTo(4460));
             Assert.That(settings.NTPPort.  ToUInt16(), Is.EqualTo(123));
+            Assert.That(settings.PlainNTP,             Is.True);
+            Assert.That(settings.NTPv5,                Is.False);
+            Assert.That(settings.InterleavedMode,      Is.EqualTo(InterleavedModePolicy.Everyone));
+            Assert.That(settings.Access.IsEveryone,    Is.True);
+            Assert.That(settings.NTPOverTLS.IsEnabled, Is.False);
             Assert.That(settings.SSHEnabled,           Is.True);
+            Assert.That(settings.SSHNTP,               Is.False);
             Assert.That(settings.SSHClients,           Is.Empty);
             Assert.That(settings.Upstream.Group,       Is.EqualTo("legal"));
             Assert.That(settings.Upstream.Poll,        Is.EqualTo(TimeSpan.FromSeconds(64)));
@@ -59,38 +68,59 @@ namespace cloud.charging.open.NTSServer.Tests
 
             var json = JObject.Parse($$"""
                 {
-                  "listen":     "127.0.0.1",
-                  "ntsKEPort":  14460,
-                  "ntpPort":    11123,
-                  "hostname":   "time.lan",
-                  "ntpServer":  "ntp.lan:1123",
-                  "timeSource": "upstream",
-                  "local":      { "stratum": 3, "referenceId": "GPS", "rootDispersionMs": 2.5 },
-                  "upstream":   { "group": "ptb", "pollSeconds": 128, "stepThresholdMs": 50, "maxSlewPPM": 100, "holdoverMinutes": 30 },
-                  "rateLimit":  true,
-                  "ssh":        { "enabled": false, "clients": [ { "name": "cs001", "keys": [ "{{key}}" ] } ] }
+                  "listen":          "127.0.0.1",
+                  "ntsKEOverTLS":    false,
+                  "ntsKEPort":       14460,
+                  "ntpPort":         11123,
+                  "plainNTP":        false,
+                  "ntpv5":           true,
+                  "interleavedMode": "authenticatedOnly",
+                  "hostname":        "time.lan",
+                  "ntpServer":       "ntp.lan:1123",
+                  "timeSource":      "upstream",
+                  "local":           { "stratum": 3, "referenceId": "GPS", "rootDispersionMs": 2.5 },
+                  "upstream":        { "group": "ptb", "pollSeconds": 128, "stepThresholdMs": 50, "maxSlewPPM": 100, "holdoverMinutes": 30 },
+                  "rateLimit":       true,
+                  "rateLimiter":     { "minimumIntervalSeconds": 1.5, "burst": 12, "kissIntervalSeconds": 45, "maxKissesPerSecond": 6.5 },
+                  "access":          { "allow": [ "192.168.1.0/24", "fd00::/64" ], "deny": [ "0.0.0.0/0", "::/0" ] },
+                  "ntpOverTLS":      { "port": 14461, "clientCertificates": true, "idleTimeoutSeconds": 45 },
+                  "ssh":             { "enabled": false, "ntp": true, "clients": [ { "name": "cs001", "keys": [ "{{key}}" ] } ] }
                 }
                 """);
 
             Assert.That(TimeServerSettings.TryParse(json, out var settings, out var error), Is.True, error);
 
-            Assert.That(settings!.Listen.ToString(),     Is.EqualTo("127.0.0.1"));
-            Assert.That(settings.NTSKEPort.ToUInt16(),   Is.EqualTo(14460));
-            Assert.That(settings.NTPPort.  ToUInt16(),   Is.EqualTo(11123));
-            Assert.That(settings.Hostname,               Is.EqualTo("time.lan"));
-            Assert.That(settings.NTPServer,              Is.EqualTo("ntp.lan:1123"));
-            Assert.That(settings.TimeSource,             Is.EqualTo(TimeSource.Upstream));
-            Assert.That(settings.Local.Stratum,          Is.EqualTo(3));
-            Assert.That(settings.Local.ReferenceId,      Is.EqualTo("GPS"));
-            Assert.That(settings.Local.RootDispersion,   Is.EqualTo(TimeSpan.FromMilliseconds(2.5)));
-            Assert.That(settings.Upstream.Group,         Is.EqualTo("ptb"));
-            Assert.That(settings.Upstream.Poll,          Is.EqualTo(TimeSpan.FromSeconds(128)));
-            Assert.That(settings.Upstream.Step,          Is.EqualTo(TimeSpan.FromMilliseconds(50)));
-            Assert.That(settings.Upstream.Slew,          Is.EqualTo(100e-6).Within(1e-12));
-            Assert.That(settings.Upstream.HoldoverTime,  Is.EqualTo(TimeSpan.FromMinutes(30)));
-            Assert.That(settings.RateLimit,              Is.True);
-            Assert.That(settings.SSHEnabled,             Is.False);
-            Assert.That(settings.SSHClients.Single().Name, Is.EqualTo("cs001"));
+            Assert.That(settings!.Listen.ToString(),                    Is.EqualTo("127.0.0.1"));
+            Assert.That(settings.NTSKEOverTLS,                          Is.False);
+            Assert.That(settings.NTSKEPort.ToUInt16(),                  Is.EqualTo(14460));
+            Assert.That(settings.NTPPort.  ToUInt16(),                  Is.EqualTo(11123));
+            Assert.That(settings.PlainNTP,                              Is.False);
+            Assert.That(settings.NTPv5,                                 Is.True);
+            Assert.That(settings.InterleavedMode,                       Is.EqualTo(InterleavedModePolicy.AuthenticatedOnly));
+            Assert.That(settings.Hostname,                              Is.EqualTo("time.lan"));
+            Assert.That(settings.NTPServer,                             Is.EqualTo("ntp.lan:1123"));
+            Assert.That(settings.TimeSource,                            Is.EqualTo(TimeSource.Upstream));
+            Assert.That(settings.Local.Stratum,                         Is.EqualTo(3));
+            Assert.That(settings.Local.ReferenceId,                     Is.EqualTo("GPS"));
+            Assert.That(settings.Local.RootDispersion,                  Is.EqualTo(TimeSpan.FromMilliseconds(2.5)));
+            Assert.That(settings.Upstream.Group,                        Is.EqualTo("ptb"));
+            Assert.That(settings.Upstream.Poll,                         Is.EqualTo(TimeSpan.FromSeconds(128)));
+            Assert.That(settings.Upstream.Step,                         Is.EqualTo(TimeSpan.FromMilliseconds(50)));
+            Assert.That(settings.Upstream.Slew,                         Is.EqualTo(100e-6).Within(1e-12));
+            Assert.That(settings.Upstream.HoldoverTime,                 Is.EqualTo(TimeSpan.FromMinutes(30)));
+            Assert.That(settings.RateLimit,                             Is.True);
+            Assert.That(settings.RateLimiter.Interval,                  Is.EqualTo(TimeSpan.FromSeconds(1.5)));
+            Assert.That(settings.RateLimiter.EffectiveBurst,            Is.EqualTo(12));
+            Assert.That(settings.RateLimiter.Kiss,                      Is.EqualTo(TimeSpan.FromSeconds(45)));
+            Assert.That(settings.RateLimiter.EffectiveMaxKissesPerSecond, Is.EqualTo(6.5).Within(1e-9));
+            Assert.That(settings.Access.Allow.Select(n => n.ToString()), Is.EqualTo(new[] { "192.168.1.0/24", "fd00::/64" }));
+            Assert.That(settings.Access.Deny. Select(n => n.ToString()), Is.EqualTo(new[] { "0.0.0.0/0", "::/0" }));
+            Assert.That(settings.NTPOverTLS.Port?.ToUInt16(),           Is.EqualTo(14461));
+            Assert.That(settings.NTPOverTLS.ClientCertificates,         Is.True);
+            Assert.That(settings.NTPOverTLS.EffectiveIdleTimeout,       Is.EqualTo(TimeSpan.FromSeconds(45)));
+            Assert.That(settings.SSHEnabled,                            Is.False);
+            Assert.That(settings.SSHNTP,                                Is.True);
+            Assert.That(settings.SSHClients.Single().Name,              Is.EqualTo("cs001"));
 
             // And back: what is written is read as the same.
             Assert.That(TimeServerSettings.TryParse(settings.ToJSON(), out var again, out error), Is.True, error);
@@ -98,24 +128,71 @@ namespace cloud.charging.open.NTSServer.Tests
 
         }
 
-        [TestCase("""{ "timeSourc": "upstream" }""",                 "nobody knows")]
-        [TestCase("""{ "timeSource": "gps" }""",                     "\"local\" or \"upstream\"")]
-        [TestCase("""{ "ntpPort": 0 }""",                            "a port")]
-        [TestCase("""{ "ntsKEPort": "4460" }""",                     "a port")]
-        [TestCase("""{ "listen": "nowhere" }""",                     "no address")]
-        [TestCase("""{ "local": { "stratum": 16 } }""",              "1 to 15")]
-        [TestCase("""{ "local": { "referenceId": "TOOLONG" } }""",   "four")]
-        [TestCase("""{ "local": { "rootDispersionMs": 0 } }""",      "never 0")]
-        [TestCase("""{ "upstream": { "pollSeconds": 1 } }""",        "pollSeconds")]
-        [TestCase("""{ "upstream": { "maxSlewPPM": 1000 } }""",      "maxSlewPPM")]
-        [TestCase("""{ "ntpServer": "a:b:c:d" }""",                  "ntpServer")]
-        [TestCase("""{ "ssh": { "clients": [ { "name": ".x", "keys": [] } ] } }""",                     "can not name")]
+        [TestCase("""{ "timeSourc": "upstream" }""",                                      "nobody knows")]
+        [TestCase("""{ "local": { "stratu": 2 } }""",                                     "nobody knows")]
+        [TestCase("""{ "upstream": { "grp": "legal" } }""",                               "nobody knows")]
+        [TestCase("""{ "rateLimiter": { "burstSize": 8 } }""",                            "nobody knows")]
+        [TestCase("""{ "access": { "permit": [] } }""",                                   "nobody knows")]
+        [TestCase("""{ "ntpOverTLS": { "tlsPort": 4461 } }""",                            "nobody knows")]
+        [TestCase("""{ "ssh": { "enable": true } }""",                                    "nobody knows")]
+        [TestCase("""{ "ssh": { "clients": [ { "name": "cs001", "keys": [], "active": true } ] } }""", "nobody knows")]
+        [TestCase("""{ "timeSource": "gps" }""",                                          "\"local\" or \"upstream\"")]
+        [TestCase("""{ "interleavedMode": "maybe" }""",                                   "interleavedMode")]
+        [TestCase("""{ "ntpPort": 0 }""",                                                 "a port")]
+        [TestCase("""{ "ntsKEPort": "4460" }""",                                          "a port")]
+        [TestCase("""{ "listen": "nowhere" }""",                                          "no address")]
+        [TestCase("""{ "local": { "stratum": 16 } }""",                                   "1 to 15")]
+        [TestCase("""{ "local": { "stratum": "abc" } }""",                                "whole number")]
+        [TestCase("""{ "local": { "referenceId": "TOOLONG" } }""",                        "four")]
+        [TestCase("""{ "local": { "referenceId": 123 } }""",                              "is text")]
+        [TestCase("""{ "local": { "rootDispersionMs": 0 } }""",                           "never 0")]
+        [TestCase("""{ "local": { "rootDispersionMs": "none" } }""",                      "is a number")]
+        [TestCase("""{ "upstream": { "pollSeconds": 1 } }""",                             "pollSeconds")]
+        [TestCase("""{ "upstream": { "pollSeconds": "fast" } }""",                        "is a number")]
+        [TestCase("""{ "upstream": { "maxSlewPPM": 1000 } }""",                           "maxSlewPPM")]
+        [TestCase("""{ "rateLimit": "yes" }""",                                           "true or false")]
+        [TestCase("""{ "plainNTP": 1 }""",                                                "true or false")]
+        [TestCase("""{ "ntpv5": "true" }""",                                              "true or false")]
+        [TestCase("""{ "ntsKEOverTLS": 0 }""",                                            "true or false")]
+        [TestCase("""{ "rateLimiter": { "minimumIntervalSeconds": 0 } }""",               "minimumIntervalSeconds")]
+        [TestCase("""{ "rateLimiter": { "burst": "eight" } }""",                          "whole number")]
+        [TestCase("""{ "access": { "allow": "10.0.0.0/8" } }""",                          "a list")]
+        [TestCase("""{ "access": { "allow": [ "10.0.0.1/8" ] } }""",                      "no bits set past its prefix")]
+        [TestCase("""{ "access": { "deny": [ "::ffff:10.0.0.0/104" ] } }""",              "IPv4 written as IPv6")]
+        [TestCase("""{ "ntpOverTLS": { "port": "4461" } }""",                             "a port")]
+        [TestCase("""{ "ntpOverTLS": { "port": 4460 } }""",                               "cannot share the same TCP port")]
+        [TestCase("""{ "ntpOverTLS": { "idleTimeoutSeconds": 0 } }""",                    "idleTimeoutSeconds")]
+        [TestCase("""{ "ntpServer": "a:b:c:d" }""",                                       "ntpServer")]
+        [TestCase("""{ "ssh": { "ntp": "on" } }""",                                       "true or false")]
+        [TestCase("""{ "ssh": { "clients": [ { "name": ".x", "keys": [] } ] } }""",       "can not name")]
         [TestCase("""{ "ssh": { "clients": [ { "name": "cs001", "keys": [ "no key at all" ] } ] } }""", "authorized_keys")]
         public void WhatCannotBeFollowedIsRefused(String JSON, String Says)
         {
 
-            Assert.That(TimeServerSettings.TryParse(JObject.Parse(JSON), out _, out var error), Is.False);
-            Assert.That(error, Does.Contain(Says));
+            Boolean parsed = true;
+            String? error  = null;
+
+            Assert.DoesNotThrow(() => parsed = TimeServerSettings.TryParse(JObject.Parse(JSON), out _, out error));
+            Assert.That(parsed, Is.False);
+            Assert.That(error,  Does.Contain(Says));
+
+        }
+
+        [Test]
+        public void NTPOverTLSMayUseTheNTSKEPortWhenNTSKEOverTLSIsOff()
+        {
+
+            var json = JObject.Parse("""
+                {
+                  "ntsKEOverTLS": false,
+                  "ntsKEPort":    4460,
+                  "ntpOverTLS":   { "port": 4460 }
+                }
+                """);
+
+            Assert.That(TimeServerSettings.TryParse(json, out var settings, out var error), Is.True, error);
+            Assert.That(settings!.NTSKEOverTLS,               Is.False);
+            Assert.That(settings.NTPOverTLS.Port?.ToUInt16(), Is.EqualTo(4460));
 
         }
 
@@ -140,7 +217,7 @@ namespace cloud.charging.open.NTSServer.Tests
         [TestCase(null,            1123,  "ntp.lan",    "udp://ntp.lan:1123")]
         [TestCase("time.lan",      123,   "ntp.lan:99", "udp://ntp.lan:99")]
         public void TheKeyExchangeNamesNTPWhereAClientCouldNotGuessIt(String?  Hostname,
-                                                                      IPPort    NTPPort,
+                                                                      IPPort   NTPPort,
                                                                       String?  NTPServer,
                                                                       String?  Named)
         {

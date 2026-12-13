@@ -209,6 +209,12 @@ namespace cloud.charging.open.NTSServer
             if (!TryParseJSONObject(Request, out var json, out var badRequest))
                 return Task.FromResult(badRequest);
 
+            foreach (var property in json.Properties())
+            {
+                if (property.Name is not ("enabled" or "ntp" or "clients"))
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, $"'{property.Name}' is not a known SSH setting."));
+            }
+
             if (json["enabled"] is JToken enabledToken && enabledToken.Type != JTokenType.Null)
             {
 
@@ -217,6 +223,18 @@ namespace cloud.charging.open.NTSServer
 
                 if (enabledToken.Value<Boolean>() != NTSServer.Settings.SSHEnabled &&
                     !NTSServer.TrySetSSHEnabled(enabledToken.Value<Boolean>(), out var notSaved))
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError, notSaved));
+
+            }
+
+            if (json["ntp"] is JToken ntpToken && ntpToken.Type != JTokenType.Null)
+            {
+
+                if (ntpToken.Type != JTokenType.Boolean)
+                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"ntp\" is true or false."));
+
+                if (ntpToken.Value<Boolean>() != NTSServer.Settings.SSHNTP &&
+                    !NTSServer.TrySetSSHNTP(ntpToken.Value<Boolean>(), out var notSaved))
                     return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError, notSaved));
 
             }

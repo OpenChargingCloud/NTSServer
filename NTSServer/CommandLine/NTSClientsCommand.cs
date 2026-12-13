@@ -21,6 +21,7 @@ using org.GraphDefined.Vanaheimr.CLI;
 using org.GraphDefined.Vanaheimr.Illias;
 using org.GraphDefined.Vanaheimr.Hermod.SSH;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+using org.GraphDefined.Vanaheimr.Norn.NTP;
 using org.GraphDefined.Vanaheimr.Norn.NTS;
 
 using cloud.charging.open.protocols.WWCP.Node.Web;
@@ -44,6 +45,7 @@ namespace cloud.charging.open.NTSServer.CommandLine
     /// ntsClients remove &lt;name&gt; [&lt;fingerprint&gt;]     take a client out, or one of its keys
     /// ntsClients enable|disable &lt;name&gt;           switch a client on or off
     /// ntsClients ssh on|off                       serve NTS-KE over SSH, or not
+    /// ntsClients ntp on|off                       serve NTP over SSH, or not
     /// </code>
     /// Kept in the "ssh" of the "ntsServer" section of the configuration file,
     /// and in effect at once: a client taken out has its session ended.
@@ -60,7 +62,7 @@ namespace cloud.charging.open.NTSServer.CommandLine
         /// </summary>
         public const String CommandName = "ntsClients";
 
-        private static readonly String[] verbs = [ "add", "remove", "enable", "disable", "ssh" ];
+        private static readonly String[] verbs = [ "add", "remove", "enable", "disable", "ssh", "ntp" ];
 
         #endregion
 
@@ -82,6 +84,11 @@ namespace cloud.charging.open.NTSServer.CommandLine
                 return cli.NTSServer.SSHClients.Clients.
                            Where (client => client.Name.StartsWith(Arguments[2], StringComparison.OrdinalIgnoreCase)).
                            Select(client => SuggestionResponse.ParameterCompleted($"{CommandName} {Arguments[1]} {client.Name}"));
+
+            if (Arguments.Length == 3 && Arguments[1] is "ssh" or "ntp")
+                return new[] { "on", "off" }.
+                           Where (choice => choice.StartsWith(Arguments[2], StringComparison.OrdinalIgnoreCase)).
+                           Select(choice => SuggestionResponse.ParameterCompleted($"{CommandName} {Arguments[1]} {choice}"));
 
             return [];
 
@@ -131,6 +138,30 @@ namespace cloud.charging.open.NTSServer.CommandLine
                                     ? "NTS-KE is served over SSH from now on."
                                     : "NTS-KE over SSH is switched on - but the SSH server of this node is off, so nobody can reach it yet."
                               : "NTS-KE is no longer served over SSH."
+                       ]);
+
+            }
+
+            #endregion
+
+            #region ntp on|off
+
+            if (verb == "ntp")
+            {
+
+                if (Arguments.Length != 3 || Arguments[2].ToLowerInvariant() is not ("on" or "off"))
+                    return Task.FromResult<String[]>([ Help() ]);
+
+                var on = Arguments[2].Equals("on", StringComparison.OrdinalIgnoreCase);
+
+                if (!node.TrySetSSHNTP(on, out var notSaved))
+                    return Task.FromResult<String[]>([ $"Not saved: {notSaved}" ]);
+
+                return Task.FromResult<String[]>([
+                           on ? node.SSHEnabled
+                                    ? "NTP is served over SSH from now on."
+                                    : "NTP over SSH is switched on - but the SSH server of this node is off, so nobody can reach it yet."
+                              : "NTP is no longer served over SSH."
                        ]);
 
             }
@@ -262,7 +293,8 @@ namespace cloud.charging.open.NTSServer.CommandLine
             var node     = cli.NTSServer;
             var clients  = node.Settings.SSHClients;
             var lines    = new List<String> {
-                               $"NTS-KE over SSH is {(node.NTSKEOverSSH ? $"served at {node.SSHURL}, subsystem {NTSKE_SSH.SubsystemName}" : node.Settings.SSHEnabled ? "switched on, but the SSH server is off" : "switched off")}."
+                               $"NTS-KE over SSH is {(node.NTSKEOverSSH ? $"served at {node.SSHURL}, subsystem {NTSKE_SSH.SubsystemName}" : node.Settings.SSHEnabled ? "switched on, but the SSH server is off" : "switched off")}.",
+                               $"NTP over SSH is {(node.NTPOverSSH ? $"served at {node.SSHURL}, subsystem {NTPOverSSH.SubsystemName}" : node.Settings.SSHNTP ? "switched on, but the SSH server is off" : "switched off")}."
                            };
 
             if (clients.Count == 0)
@@ -356,8 +388,8 @@ namespace cloud.charging.open.NTSServer.CommandLine
 
         public override String Help()
 
-            => $"{CommandName} [add <name> <authorized_keys line> | remove <name> [<fingerprint>] | enable|disable <name> | ssh on|off] - " +
-                "the machines that may make NTS key exchanges over SSH, by their keys or by the certificates of an SSH CA (cert-authority), " +
+            => $"{CommandName} [add <name> <authorized_keys line> | remove <name> [<fingerprint>] | enable|disable <name> | ssh on|off | ntp on|off] - " +
+                "the machines that may make NTS key exchanges (and NTP queries) over SSH, by their keys or by the certificates of an SSH CA (cert-authority), " +
                 "and when each was last served";
 
         #endregion
