@@ -207,6 +207,63 @@ namespace cloud.charging.open.NTSServer
 
 
     /// <summary>
+    /// Where the TLS server identity of NTS-KE over TLS 1.3 (and NTP over TLS)
+    /// comes from: the node's certificate store (falling back to the kept
+    /// self-signed identity), or direct PEM file(s) kept up to date on disk -
+    /// certbot's fullchain.pem and privkey.pem, say.
+    /// </summary>
+    /// <param name="FullChain">The PEM file holding the leaf certificate and any intermediate CA certificates; null for the certificate store.</param>
+    /// <param name="PrivateKey">The PEM file holding the private key; null where the key is in <paramref name="FullChain"/>.</param>
+    public sealed record TLSCertificateFiles(String? FullChain  = null,
+                                             String? PrivateKey = null)
+    {
+
+        public const String StoreText     = "store";
+        public const Int32  MaxPathLength = 4096;
+
+        /// <summary>
+        /// The node's certificate store (with self-signed fallback).
+        /// </summary>
+        public static TLSCertificateFiles Store { get; } = new ();
+
+        /// <summary>
+        /// Whether the certificate is chosen from the node's certificate store
+        /// rather than from direct PEM file paths.
+        /// </summary>
+        public Boolean IsStore
+            => FullChain is null;
+
+        /// <summary>
+        /// Relative paths resolved beside the configuration file that named
+        /// them, as the store's own directory and "web.tls.certificate" are.
+        /// </summary>
+        public TLSCertificateFiles Beside(String ConfigurationFile)
+        {
+
+            if (IsStore)
+                return this;
+
+            var directory = Path.GetDirectoryName(Path.GetFullPath(ConfigurationFile)) ?? ".";
+
+            return new (Path.GetFullPath(FullChain!, directory),
+                        PrivateKey is not null
+                            ? Path.GetFullPath(PrivateKey, directory)
+                            : null);
+
+        }
+
+        public override String ToString()
+
+            => IsStore
+                   ? "the certificate store"
+                   : PrivateKey is not null
+                         ? $"'{FullChain}' and '{PrivateKey}'"
+                         : $"'{FullChain}'";
+
+    }
+
+
+    /// <summary>
     /// NTP over TLS after BSI TR-03109-5 § 7: optional TCP listener showing the
     /// same TLS server identity as NTS-KE over TLS, and optionally requiring
     /// every client to present a certificate chaining to a client root of the
@@ -268,6 +325,7 @@ namespace cloud.charging.open.NTSServer
     ///   "listen":          "0.0.0.0",
     ///   "ntsKEOverTLS":    true,
     ///   "ntsKEPort":       4460,
+    ///   "tls":             { "fullchain": null, "privateKey": null },
     ///   "ntpPort":         123,
     ///   "plainNTP":        true,
     ///   "ntpv5":           false,
@@ -309,9 +367,13 @@ namespace cloud.charging.open.NTSServer
         public static readonly IPPort  DefaultNTPPort    = IPPort.NTP;
 
         private static readonly HashSet<String> knownKeys = [
-            "listen", "ntsKEOverTLS", "ntsKEPort", "ntpPort", "plainNTP", "ntpv5", "interleavedMode",
+            "listen", "ntsKEOverTLS", "ntsKEPort", "tls", "ntpPort", "plainNTP", "ntpv5", "interleavedMode",
             "hostname", "ntpServer", "timeSource", "local", "upstream",
             "rateLimit", "rateLimiter", "access", "ntpOverTLS", "ssh"
+        ];
+
+        private static readonly HashSet<String> knownTLSKeys = [
+            "fullchain", "privateKey"
         ];
 
         private static readonly HashSet<String> knownLocalKeys = [
@@ -363,6 +425,12 @@ namespace cloud.charging.open.NTSServer
         /// The TCP port of NTS-KE over TLS 1.3.
         /// </summary>
         public IPPort                        NTSKEPort        { get; init; } = DefaultNTSKEPort;
+
+        /// <summary>
+        /// Direct PEM file(s) for the TLS server identity of NTS-KE over TLS
+        /// and NTP over TLS, or <see cref="TLSCertificateFiles.Store"/>.
+        /// </summary>
+        public TLSCertificateFiles           TLS              { get; init; } = TLSCertificateFiles.Store;
 
         /// <summary>
         /// The UDP port of NTP and NTS.
@@ -566,6 +634,70 @@ namespace cloud.charging.open.NTSServer
                            NTPv5            = ntpv5,
                            InterleavedMode  = interleavedMode
                        };
+
+            #endregion
+
+            #region tls
+
+            if (json["tls"] is JToken tlsToken && tlsToken.Type != JTokenType.Null)
+            {
+                switch (tlsToken)
+                {
+
+                    case JValue { Type: JTokenType.String } tlsString:
+
+                        if (!String.Equals(tlsString.Value<String>()?.Trim(), TLSCertificateFiles.StoreText, StringComparison.OrdinalIgnoreCase))
+                        {
+                            Error = $"\"tls\" of the \"{SectionName}\" section is \"{TLSCertificateFiles.StoreText}\" or {{ \"fullchain\": \"<file>\", \"privateKey\": \"<file>\" }}, not '{tlsString.Value<String>()}'.";
+                            return false;
+                        }
+
+                        settings = settings with { TLS = TLSCertificateFiles.Store };
+                        break;
+
+                    case JObject tlsObject:
+
+                        if (!CheckKnownKeys(tlsObject, knownTLSKeys, $"\"tls\" of the \"{SectionName}\" section", out Error) ||
+                            !TryReadString(tlsObject, "fullchain",  $"\"tls\" of the \"{SectionName}\" section", out var fullChain,  out Error) ||
+                            !TryReadString(tlsObject, "privateKey", $"\"tls\" of the \"{SectionName}\" section", out var privateKey, out Error))
+                        {
+                            return false;
+                        }
+
+                        if (fullChain  is { Length: 0 }) fullChain  = null;
+                        if (privateKey is { Length: 0 }) privateKey = null;
+
+                        if (fullChain is { Length: > TLSCertificateFiles.MaxPathLength })
+                        {
+                            Error = $"\"tls\".\"fullchain\" of the \"{SectionName}\" section is longer than {TLSCertificateFiles.MaxPathLength} characters.";
+                            return false;
+                        }
+
+                        if (privateKey is { Length: > TLSCertificateFiles.MaxPathLength })
+                        {
+                            Error = $"\"tls\".\"privateKey\" of the \"{SectionName}\" section is longer than {TLSCertificateFiles.MaxPathLength} characters.";
+                            return false;
+                        }
+
+                        if (privateKey is not null && fullChain is null)
+                        {
+                            Error = $"\"tls\".\"privateKey\" of the \"{SectionName}\" section is the key of the certificate \"tls\".\"fullchain\" names: give \"fullchain\" as well.";
+                            return false;
+                        }
+
+                        settings = settings with {
+                                       TLS = fullChain is not null
+                                                 ? new TLSCertificateFiles(fullChain, privateKey)
+                                                 : TLSCertificateFiles.Store
+                                   };
+                        break;
+
+                    default:
+                        Error = $"\"tls\" of the \"{SectionName}\" section is \"{TLSCertificateFiles.StoreText}\" or {{ \"fullchain\": \"<file>\", \"privateKey\": \"<file>\" }}.";
+                        return false;
+
+                }
+            }
 
             #endregion
 
@@ -1056,6 +1188,10 @@ namespace cloud.charging.open.NTSServer
                    new JProperty("listen",           TextOf(Listen)),
                    new JProperty("ntsKEOverTLS",     NTSKEOverTLS),
                    new JProperty("ntsKEPort",        NTSKEPort.ToUInt16()),
+                   new JProperty("tls",              new JObject(
+                       new JProperty("fullchain",               TLS.FullChain),
+                       new JProperty("privateKey",              TLS.PrivateKey)
+                   )),
                    new JProperty("ntpPort",          NTPPort.  ToUInt16()),
                    new JProperty("plainNTP",         PlainNTP),
                    new JProperty("ntpv5",            NTPv5),
@@ -1122,7 +1258,7 @@ namespace cloud.charging.open.NTSServer
             foreach (var property in ToJSON().Properties())
             {
 
-                if (property.Name == "ssh")
+                if (property.Name is "ssh" or "tls")
                     continue;
 
                 if (property.Value is JObject inner)

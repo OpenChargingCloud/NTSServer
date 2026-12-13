@@ -220,6 +220,12 @@ export const timeServerSettingsPage: Page = {
                         <label>NTS-KE over TLS (TCP)
                             <input type="number" name="ntsKEPort" min="1" max="65535" step="1" required
                                    value="${Settings.ntsKEPort}" ?disabled=${!mayChange} />
+                            ${Settings.tls?.fullchain ? html`
+                                <span class="hint">
+                                    Certificate read from <code>${Settings.tls.fullchain}</code>${Settings.tls.privateKey ? html` and <code>${Settings.tls.privateKey}</code>` : nothing}
+                                    (set via <code>--ntske-cert</code> / <code>configuration.json</code>, reloaded automatically).
+                                </span>
+                            ` : nothing}
                         </label>
 
                         <label>NTP and NTP+NTS (UDP)

@@ -116,6 +116,8 @@ namespace cloud.charging.open.NTSServer.CommandLine
                           (host.Identity.Chain.Count > 0 ? $" (+{host.Identity.Chain.Count} intermediate(s))" : ""));
                 lines.Add($"                SHA-256 {host.Identity.Fingerprint}");
                 lines.Add($"                {host.Identity.Source}");
+                if (node.LastTLSError is String tlsProblem)
+                    lines.Add($"                renewal problem: {tlsProblem}");
             }
             else
                 lines.Add("NTS-KE (TLS)    switched off");

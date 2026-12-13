@@ -227,6 +227,7 @@ export const timeServerPage: Page = {
                         ${kv('Valid for',    tls.names.join(', '))}
                         ${kv('Valid until',  formatTimestamp(tls.notAfter))}
                         ${kv('From',         tls.source)}
+                        ${tls.problem ? kv('Renewal problem', tls.problem) : nothing}
                         ${kv('SHA-256',      html`<code class="fingerprint" id="tls-fingerprint">${tls.fingerprint}</code>`)}
                     </div>
 

@@ -477,6 +477,27 @@ describe('the keys the responses are signed with', () => {
 
     });
 
+    it('shows a renewal problem when a newer PEM file on disk could not be adopted', async () => {
+
+        const root = await open(timeServerPage, '/ntsServer', [ 'timeserver:read' ],
+                                ({ method, path }) => {
+                                    if (method === 'GET' && path === '/ntsServer') {
+                                        const s = status(false);
+                                        const ntsKE = s['ntsKE'] as { tls: Record<string, unknown> };
+                                        ntsKE.tls['selfSigned'] = false;
+                                        ntsKE.tls['source']     = "'/etc/ntsservercli/fullchain.pem' and '/etc/ntsservercli/privkey.pem'";
+                                        ntsKE.tls['problem']    = 'its private key does not match the certificate\'s public key';
+                                        return s;
+                                    }
+                                    return undefined;
+                                },
+                                root => root.querySelector('#ntske-tls') !== null);
+
+        assert.match(root.querySelector('#ntske-tls')!.textContent!, /Renewal problem/);
+        assert.match(root.querySelector('#ntske-tls')!.textContent!, /does not match/);
+
+    });
+
 });
 
 

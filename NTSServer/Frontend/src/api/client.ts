@@ -136,6 +136,8 @@ export interface NTSKEIdentity {
     selfSigned:      boolean;
     /** How many intermediate CA certificates accompany the leaf in TLS handshakes. */
     intermediates?:  number;
+    /** Why a newer file on disk could not be taken while this certificate stays in service. */
+    problem?:        string | null;
     /** The certificate alone, in PEM - never the key. */
     pem:             string;
 }
@@ -335,11 +337,18 @@ export interface NTPOverTLSSettings {
     idleTimeoutSeconds:  number;
 }
 
+/** Direct PEM file paths configured for NTS-KE over TLS and NTP over TLS. */
+export interface TLSCertificateFiles {
+    fullchain:   string | null;
+    privateKey:  string | null;
+}
+
 /** The "ntsServer" section as it is in effect - the switches of this start included. */
 export interface TimeServerSettings {
     listen:            string;
     ntsKEOverTLS?:     boolean;
     ntsKEPort:         number;
+    tls?:              TLSCertificateFiles;
     ntpPort:           number;
     plainNTP?:         boolean;
     ntpv5?:            boolean;

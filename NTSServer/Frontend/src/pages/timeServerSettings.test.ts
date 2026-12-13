@@ -184,4 +184,16 @@ describe('the settings of the time server', () => {
 
     });
 
+    it('notes direct PEM file paths when NTS-KE reads its certificate from disk', async () => {
+
+        settings = { ...settingsOf(), tls: { fullchain: '/etc/ntsservercli/fullchain.pem', privateKey: '/etc/ntsservercli/privkey.pem' } };
+
+        const root = await open(timeServerSettingsPage, '/ntsServer/settings', [ 'timeserver:read' ],
+                                ntsServer, root => root.querySelector('#settings') !== null);
+
+        assert.match(root.querySelector('#listening')!.textContent!, /\/etc\/ntsservercli\/fullchain\.pem/);
+        assert.match(root.querySelector('#listening')!.textContent!, /\/etc\/ntsservercli\/privkey\.pem/);
+
+    });
+
 });

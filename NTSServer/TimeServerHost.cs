@@ -488,11 +488,8 @@ namespace cloud.charging.open.NTSServer
             try
             {
 
-                if (Identity.Fingerprint == this.Identity.Fingerprint &&
-                    Identity.Chain.Count == this.Identity.Chain.Count)
-                {
+                if (Identity.SameChainAs(this.Identity))
                     return;
-                }
 
                 server?.RenewTLSIdentity(Identity.Certificate,
                                          Identity.PrivateKey,

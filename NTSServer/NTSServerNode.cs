@@ -144,10 +144,23 @@ namespace cloud.charging.open.NTSServer
         /// </summary>
         public const                String    HTTPRoot          = "cloud.charging.open.NTSServer.HTTPRoot.";
 
+        /// <summary>
+        /// How often configured TLS PEM files are checked for content changes
+        /// when no explicit reload signal arrives.
+        /// </summary>
+        public static readonly      TimeSpan  DefaultTLSFileCheckInterval  = TimeSpan.FromSeconds(10);
+
         private          Boolean                                         ntskeOverSSHServed;
         private          Boolean                                         ntpOverSSHServed;
         private readonly Func<TimeServerSettings, TimeServerSettings>?   commandLine;
-        private readonly SemaphoreSlim                                   settingsGate = new (1, 1);
+        private readonly SemaphoreSlim                                   settingsGate         = new (1, 1);
+        private readonly SemaphoreSlim                                   tlsReloadGate        = new (1, 1);
+        private readonly TLSCertificateFiles                             tlsFiles;
+        private readonly TimeSpan                                        tlsFileCheckInterval;
+        private          String?                                         loadedTLSDigest;
+        private volatile String?                                         lastTLSError;
+        private          CancellationTokenSource?                        tlsWatcherCTS;
+        private          Task?                                           tlsWatcherTask;
 
         #endregion
 
@@ -202,6 +215,22 @@ namespace cloud.charging.open.NTSServer
         public Boolean              NTPOverSSH
             => ntpOverSSHServed && SSHEnabled;
 
+        /// <summary>
+        /// The direct PEM file(s) NTS-KE over TLS and NTP over TLS read their
+        /// server identity from, resolved beside the configuration file, or
+        /// <see cref="TLSCertificateFiles.Store"/>.
+        /// </summary>
+        public TLSCertificateFiles  TLSFiles
+            => tlsFiles;
+
+        /// <summary>
+        /// Why the configured TLS PEM file(s) could not be taken on the most
+        /// recent reload attempt while the previous identity stays in service,
+        /// or null where they are healthy (or where the store is used).
+        /// </summary>
+        public String?              LastTLSError
+            => lastTLSError;
+
         #endregion
 
         #region Constructor(s)
@@ -228,9 +257,10 @@ namespace cloud.charging.open.NTSServer
                              String?                                          LogPath            = null,
                              Boolean                                          BridgeDebugLog     = true,
                              ServedClock?                                     Clock              = null,
-                             SSHSettings?                                     SSH                = null,
-                             WebConfiguration?                                Web                = null,
-                             Func<TimeServerSettings, TimeServerSettings>?    CommandLine        = null)
+                             SSHSettings?                                     SSH                   = null,
+                             WebConfiguration?                                Web                   = null,
+                             Func<TimeServerSettings, TimeServerSettings>?    CommandLine           = null,
+                             TimeSpan?                                        TLSFileCheckInterval  = null)
 
             : base(Kind:                  NTSServerKind,
                    Version:               typeof(NTSServerNode).Assembly.GetName().Version?.ToString(3) ?? "0.0.0",
@@ -279,7 +309,11 @@ namespace cloud.charging.open.NTSServer
                                     ? CommandLine(settings)
                                     : settings;
 
-            this.Directory  = NTSServerPath ?? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(this.ConfigFile.Path)) ?? ".", DefaultDirectory);
+            this.Directory             = NTSServerPath ?? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(this.ConfigFile.Path)) ?? ".", DefaultDirectory);
+            this.tlsFiles              = this.Settings.TLS.Beside(this.ConfigFile.Path);
+            this.tlsFileCheckInterval  = TLSFileCheckInterval is { Ticks: > 0 } interval
+                                             ? interval
+                                             : DefaultTLSFileCheckInterval;
 
             #endregion
 
@@ -292,7 +326,21 @@ namespace cloud.charging.open.NTSServer
 
             #region The TLS identity NTS-KE (and NTP over TLS) shows
 
-            var identity = ChooseIdentity(out var identityNote);
+            NTSKETLSIdentity identity;
+            String?          identityNote = null;
+
+            if (!tlsFiles.IsStore)
+            {
+
+                if (!NTSKETLSIdentity.TryFromFiles(tlsFiles.FullChain!, tlsFiles.PrivateKey, out var fromFiles, out var tlsError, out var digest))
+                    throw new InvalidOperationException($"The TLS identity of NTS-KE could not be read from {tlsFiles}: {tlsError}.");
+
+                identity              = fromFiles;
+                this.loadedTLSDigest  = digest;
+
+            }
+            else
+                identity = ChooseIdentity(out identityNote);
 
             if (Settings.NTSKEOverTLS || Settings.NTPOverTLS.IsEnabled)
             {
@@ -385,13 +433,13 @@ namespace cloud.charging.open.NTSServer
 
             this.Certificates.OnChanged += async () => {
 
+                if (!tlsFiles.IsStore)
+                    return;
+
                 var chosen = ChooseIdentity(out _);
 
-                if (chosen.Fingerprint == Host.Identity.Fingerprint &&
-                    chosen.Chain.Count == Host.Identity.Chain.Count)
-                {
+                if (chosen.SameChainAs(Host.Identity))
                     return;
-                }
 
                 try
                 {
@@ -682,6 +730,173 @@ namespace cloud.charging.open.NTSServer
             if (Settings.TimeSource == TimeSource.Local)
                 await Host.StartAsync(ClockDescription.Local(Settings.Local));
 
+            StartTLSFileWatcher();
+
+        }
+
+        #endregion
+
+        #region (protected override) OnReload() / ReloadTLSIdentityAsync()
+
+        /// <summary>
+        /// Re-read the TLS server identity of NTS-KE (and NTP over TLS) at once
+        /// when 'systemctl reload' sends SIGHUP - without waiting for the
+        /// background file-check interval.
+        /// </summary>
+        protected override Task OnReload()
+            => ReloadTLSIdentityAsync();
+
+        /// <summary>
+        /// Check the configured TLS PEM file(s) - or the certificate store -
+        /// right now and adopt a renewed identity from the next handshake on.
+        /// Where renewed PEM file(s) cannot be read or their key does not match
+        /// yet, the certificate currently in service stays and <see cref="LastTLSError"/>
+        /// records why.
+        /// </summary>
+        public async Task ReloadTLSIdentityAsync()
+        {
+
+            await tlsReloadGate.WaitAsync();
+
+            try
+            {
+
+                if (tlsFiles.IsStore)
+                {
+
+                    var chosen = ChooseIdentity(out _);
+
+                    if (chosen.SameChainAs(Host.Identity))
+                        return;
+
+                    await Host.RenewIdentityAsync(chosen);
+
+                    Log.Notice($"NTS-KE over TLS shows {chosen.Subject} ({chosen.Source}) from now on, valid until {chosen.NotAfter:yyyy-MM-dd}, SHA-256 {chosen.Fingerprint}" +
+                               (chosen.Chain.Count > 0 ? $", with {chosen.Chain.Count} intermediate certificate(s)" : "") + ".",
+                               "ntsserver", "tls", "security");
+
+                    return;
+
+                }
+
+                Byte[]  certBytes;
+                Byte[]? keyBytes = null;
+
+                try
+                {
+                    certBytes = File.ReadAllBytes(tlsFiles.FullChain!);
+                    if (tlsFiles.PrivateKey is not null)
+                        keyBytes = File.ReadAllBytes(tlsFiles.PrivateKey);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    ReportTLSFileProblem($"could not be read: {e.Message}");
+                    return;
+                }
+
+                var digest = NTSKETLSIdentity.DigestOf(certBytes, keyBytes);
+
+                if (String.Equals(digest, loadedTLSDigest, StringComparison.Ordinal))
+                {
+                    lastTLSError = null;
+                    return;
+                }
+
+                if (!NTSKETLSIdentity.TryFromOctets(certBytes, keyBytes, tlsFiles.FullChain!, tlsFiles.PrivateKey, out var renewed, out var parseError))
+                {
+                    ReportTLSFileProblem(parseError);
+                    return;
+                }
+
+                var changed      = !renewed.SameChainAs(Host.Identity);
+                loadedTLSDigest  = digest;
+                lastTLSError     = null;
+
+                await Host.RenewIdentityAsync(renewed);
+
+                if (changed)
+                    Log.Notice($"NTS-KE over TLS shows {renewed.Subject} ({renewed.Source}) from now on, valid until {renewed.NotAfter:yyyy-MM-dd}, SHA-256 {renewed.Fingerprint}" +
+                               (renewed.Chain.Count > 0 ? $", with {renewed.Chain.Count} intermediate certificate(s)" : "") + ".",
+                               "ntsserver", "tls", "security");
+
+            }
+            finally
+            {
+                tlsReloadGate.Release();
+            }
+
+        }
+
+        private void ReportTLSFileProblem(String Problem)
+        {
+
+            if (String.Equals(Problem, lastTLSError, StringComparison.Ordinal))
+                return;
+
+            lastTLSError = Problem;
+
+            Log.Warning($"The TLS identity of NTS-KE was not taken from {tlsFiles}: {Problem}. " +
+                        $"{Host.Identity.Subject} (SHA-256 {Host.Identity.Fingerprint}) is shown still.",
+                        "ntsserver", "tls", "security");
+
+        }
+
+        private void StartTLSFileWatcher()
+        {
+
+            if (tlsFiles.IsStore || tlsWatcherTask is not null)
+                return;
+
+            var cts         = new CancellationTokenSource();
+            tlsWatcherCTS   = cts;
+            var token       = cts.Token;
+
+            tlsWatcherTask  = Task.Run(async () => {
+
+                using var timer = new PeriodicTimer(tlsFileCheckInterval);
+
+                try
+                {
+                    while (await timer.WaitForNextTickAsync(token))
+                    {
+                        try
+                        {
+                            await ReloadTLSIdentityAsync();
+                        }
+                        catch (Exception e)
+                        {
+                            Log.Warning($"Checking the TLS PEM files of NTS-KE failed: {e.Message}", "ntsserver", "tls");
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                { }
+
+            }, token);
+
+        }
+
+        private async Task StopTLSFileWatcherAsync()
+        {
+
+            if (tlsWatcherCTS is CancellationTokenSource cts)
+            {
+                tlsWatcherCTS = null;
+                await cts.CancelAsync();
+                cts.Dispose();
+            }
+
+            if (tlsWatcherTask is Task watcher)
+            {
+                tlsWatcherTask = null;
+                try
+                {
+                    await watcher;
+                }
+                catch (OperationCanceledException)
+                { }
+            }
+
         }
 
         #endregion
@@ -735,6 +950,8 @@ namespace cloud.charging.open.NTSServer
 
         protected override async Task OnStopping()
         {
+
+            await StopTLSFileWatcherAsync();
 
             if (Upstream is not null)
                 await Upstream.StopAsync();
@@ -880,6 +1097,10 @@ namespace cloud.charging.open.NTSServer
                 if (!TimeServerSettings.TryParse(merged, out var requested, out var invalid))
                     return new TimeServerSettingsChange(before, [], [], Refused: invalid ?? "These are no settings of the time server.");
 
+                if (Changes.ContainsKey("tls") && requested.TLS != before.TLS)
+                    return new TimeServerSettingsChange(before, [], [],
+                               Refused: "The PEM files of NTS-KE over TLS are named on the command line (--ntske-cert and --ntske-key) or in configuration.json, not over HTTP.");
+
                 var changed = TimeServerSettings.Differences(before, requested);
 
                 if (changed.Count == 0)
@@ -904,6 +1125,7 @@ namespace cloud.charging.open.NTSServer
                 var now     = Settings;
 
                 Settings    = requested with {
+                                  TLS         = now.TLS,
                                   SSHEnabled  = now.SSHEnabled,
                                   SSHNTP      = now.SSHNTP,
                                   SSHClients  = now.SSHClients
@@ -988,12 +1210,12 @@ namespace cloud.charging.open.NTSServer
 
             #region The name a self-signed certificate of NTS-KE is made out to
 
-            if (From.Hostname != To.Hostname)
+            if (From.Hostname != To.Hostname && tlsFiles.IsStore)
             {
 
                 var chosen = ChooseIdentity(To.Hostname, out _);
 
-                if (chosen.Fingerprint != Host.Identity.Fingerprint)
+                if (!chosen.SameChainAs(Host.Identity))
                 {
 
                     await Host.RenewIdentityAsync(chosen);
@@ -1203,6 +1425,7 @@ namespace cloud.charging.open.NTSServer
                                new JProperty("source",         Host.Identity.Source),
                                new JProperty("selfSigned",     Host.Identity.IsSelfSigned),
                                new JProperty("intermediates",  Host.Identity.Chain.Count),
+                               new JProperty("problem",        LastTLSError),
                                new JProperty("pem",            Host.Identity.CertificatePEM)
                            ))
                        )),
@@ -1430,6 +1653,8 @@ namespace cloud.charging.open.NTSServer
         /// </summary>
         public override async ValueTask DisposeAsync()
         {
+
+            await StopTLSFileWatcherAsync();
 
             await base.DisposeAsync();
 

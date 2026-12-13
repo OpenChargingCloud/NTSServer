@@ -47,14 +47,14 @@ namespace cloud.charging.open.NTSServer
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Either a TLS server identity of the node's certificate store - one made
-    /// out to the name clients reach this server by, by the PKI next door or
-    /// anybody else, with whatever intermediate CA certificates travel with it,
-    /// and put in on the Server identities page or with
-    /// --import-certificate tlsServerIdentity=&lt;file&gt; - or, where the
-    /// store has none for "ntske", one made here once and kept: self-signed,
-    /// which a client has to be told to trust, by its fingerprint or as a
-    /// root of its own.
+    /// Either read directly from configured PEM file(s) - certbot's
+    /// fullchain.pem and privkey.pem, say (--ntske-cert / --ntske-key, or
+    /// "tls" of the "ntsServer" section) -, or a TLS server identity of the
+    /// node's certificate store - put in on the Server identities page or with
+    /// --import-certificate tlsServerIdentity=&lt;file&gt; -, or, where
+    /// neither is given, one made here once and kept: self-signed, which a
+    /// client has to be told to trust, by its fingerprint or as a root of its
+    /// own.
     /// </para>
     /// <para>
     /// Kept rather than made at every start, and that is the point of having
@@ -109,6 +109,32 @@ namespace cloud.charging.open.NTSServer
                 return builder.ToString();
 
             }
+        }
+
+        #endregion
+
+        #region SameChainAs(Other)
+
+        /// <summary>
+        /// Whether this identity presents the exact same leaf certificate and
+        /// ordered intermediate CA chain as <paramref name="Other"/>.
+        /// </summary>
+        public Boolean SameChainAs(NTSKETLSIdentity? Other)
+        {
+
+            if (Other is null ||
+                !String.Equals(Fingerprint, Other.Fingerprint, StringComparison.Ordinal) ||
+                Chain.Count != Other.Chain.Count)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < Chain.Count; i++)
+                if (!Chain[i].GetEncoded().AsSpan().SequenceEqual(Other.Chain[i].GetEncoded()))
+                    return false;
+
+            return true;
+
         }
 
         #endregion
@@ -172,6 +198,155 @@ namespace cloud.charging.open.NTSServer
                 return TryFromPem(Encoding.UTF8.GetString(content), Source, IsSelfSigned: false, out Identity, out Error);
 
             return TryFromPkcs12(content, Source, out Identity, out Error);
+
+        }
+
+        #endregion
+
+        #region (static) TryFromFiles(CertificatePath, KeyPath, out Identity, out Error, out Digest)
+
+        /// <summary>
+        /// Read a TLS server identity from one combined PEM (or unencrypted
+        /// PKCS#12) file, or from a certificate-chain PEM file paired with a
+        /// separate private-key PEM file (such as certbot's fullchain.pem and
+        /// privkey.pem).
+        /// </summary>
+        public static Boolean TryFromFiles(String                                      CertificatePath,
+                                           String?                                     KeyPath,
+                                           [NotNullWhen(true)]  out NTSKETLSIdentity?  Identity,
+                                           [NotNullWhen(false)] out String?            Error)
+
+            => TryFromFiles(CertificatePath, KeyPath, out Identity, out Error, out _);
+
+        /// <summary>
+        /// Read a TLS server identity from configured file path(s), returning
+        /// the SHA-256 content digest of the raw file bytes alongside it so
+        /// renewals can be detected by content rather than by file timestamps.
+        /// </summary>
+        public static Boolean TryFromFiles(String                                      CertificatePath,
+                                           String?                                     KeyPath,
+                                           [NotNullWhen(true)]  out NTSKETLSIdentity?  Identity,
+                                           [NotNullWhen(false)] out String?            Error,
+                                           out String?                                 Digest)
+        {
+
+            Identity  = null;
+            Digest    = null;
+
+            Byte[]  certBytes;
+            Byte[]? keyBytes = null;
+
+            try
+            {
+                certBytes = File.ReadAllBytes(CertificatePath);
+            }
+            catch (Exception e)
+            {
+                Error = $"'{CertificatePath}' could not be read: {e.Message}";
+                return false;
+            }
+
+            if (KeyPath is not null)
+            {
+                try
+                {
+                    keyBytes = File.ReadAllBytes(KeyPath);
+                }
+                catch (Exception e)
+                {
+                    Error = $"'{KeyPath}' could not be read: {e.Message}";
+                    return false;
+                }
+            }
+
+            Digest = DigestOf(certBytes, keyBytes);
+
+            return TryFromOctets(certBytes, keyBytes, CertificatePath, KeyPath, out Identity, out Error);
+
+        }
+
+        /// <summary>
+        /// Parse a TLS server identity from the already-read octets of a
+        /// certificate file and an optional separate private-key file.
+        /// </summary>
+        public static Boolean TryFromOctets(Byte[]                                      CertificateContent,
+                                            Byte[]?                                     KeyContent,
+                                            String                                      CertificatePath,
+                                            String?                                     KeyPath,
+                                            [NotNullWhen(true)]  out NTSKETLSIdentity?  Identity,
+                                            [NotNullWhen(false)] out String?            Error)
+        {
+
+            Identity = null;
+
+            if (CertificateContent.Length == 0)
+            {
+                Error = $"'{CertificatePath}' is empty";
+                return false;
+            }
+
+            var source = KeyPath is not null
+                             ? $"'{CertificatePath}' and '{KeyPath}'"
+                             : $"'{CertificatePath}'";
+
+            if (KeyContent is null)
+            {
+
+                if (LooksLikePem(CertificateContent))
+                    return TryFromPem(Encoding.UTF8.GetString(CertificateContent), source, IsSelfSigned: false, out Identity, out Error);
+
+                return TryFromPkcs12(CertificateContent, source, out Identity, out Error);
+
+            }
+
+            if (KeyContent.Length == 0)
+            {
+                Error = $"'{KeyPath}' is empty";
+                return false;
+            }
+
+            if (!LooksLikePem(CertificateContent))
+            {
+                Error = $"'{CertificatePath}' is not a PEM certificate file";
+                return false;
+            }
+
+            if (!LooksLikePem(KeyContent))
+            {
+                Error = $"'{KeyPath}' is not a PEM private-key file";
+                return false;
+            }
+
+            return TryFromSeparatePem(Encoding.UTF8.GetString(CertificateContent),
+                                      Encoding.UTF8.GetString(KeyContent),
+                                      CertificatePath,
+                                      KeyPath!,
+                                      source,
+                                      out Identity,
+                                      out Error);
+
+        }
+
+        /// <summary>
+        /// Length-framed SHA-256 over the certificate file octets and optional
+        /// private-key file octets.
+        /// </summary>
+        public static String DigestOf(ReadOnlySpan<Byte>  CertificateContent,
+                                      ReadOnlySpan<Byte>  KeyContent)
+        {
+
+            using var sha   = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            Span<Byte> len  = stackalloc Byte[8];
+
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(len, CertificateContent.Length);
+            sha.AppendData(len);
+            sha.AppendData(CertificateContent);
+
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(len, KeyContent.Length);
+            sha.AppendData(len);
+            sha.AppendData(KeyContent);
+
+            return Convert.ToHexString(sha.GetHashAndReset());
 
         }
 
@@ -371,18 +546,8 @@ namespace cloud.charging.open.NTSServer
                 }
 
                 // PemReader handles PKCS#8 and traditional OpenSSL keys; fall back
-                // to .NET's PEM import where an EC PRIVATE KEY block was not read.
-                if (privateKey is null)
-                {
-                    try
-                    {
-                        using var ecdsa = ECDsa.Create();
-                        ecdsa.ImportFromPem(Pem);
-                        privateKey = PrivateKeyFactory.CreateKey(ecdsa.ExportPkcs8PrivateKey());
-                    }
-                    catch
-                    { }
-                }
+                // to .NET's PEM import where a key block was not read.
+                privateKey ??= TryImportDotNetPrivateKeyFromPem(Pem);
 
                 if (certificates.Count == 0)
                 {
@@ -409,6 +574,117 @@ namespace cloud.charging.open.NTSServer
                 Error = $"its PEM content could not be read: {e.Message}";
                 return false;
             }
+
+        }
+
+        private static Boolean TryFromSeparatePem(String                                      CertificatePem,
+                                                  String                                      KeyPem,
+                                                  String                                      CertificatePath,
+                                                  String                                      KeyPath,
+                                                  String                                      Source,
+                                                  [NotNullWhen(true)]  out NTSKETLSIdentity?  Identity,
+                                                  [NotNullWhen(false)] out String?            Error)
+        {
+
+            Identity = null;
+
+            List<BCX509Certificate> certificates;
+
+            try
+            {
+
+                certificates = [];
+
+                using var certReader = new StringReader(CertificatePem);
+                var       pemReader  = new PemReader(certReader);
+
+                while (pemReader.ReadObject() is Object item)
+                    if (item is BCX509Certificate cert)
+                        certificates.Add(cert);
+
+            }
+            catch (Exception e)
+            {
+                Error = $"'{CertificatePath}' could not be read as PEM: {e.Message}";
+                return false;
+            }
+
+            if (certificates.Count == 0)
+            {
+                Error = $"'{CertificatePath}' holds no certificate";
+                return false;
+            }
+
+            AsymmetricKeyParameter? privateKey = null;
+
+            try
+            {
+
+                using var keyReader = new StringReader(KeyPem);
+                var       pemReader = new PemReader(keyReader);
+
+                while (pemReader.ReadObject() is Object item)
+                {
+                    switch (item)
+                    {
+
+                        case AsymmetricCipherKeyPair pair when pair.Private is not null:
+                            privateKey ??= pair.Private;
+                            break;
+
+                        case AsymmetricKeyParameter key when key.IsPrivate:
+                            privateKey ??= key;
+                            break;
+
+                    }
+                }
+
+            }
+            catch (Exception e)
+            {
+                Error = $"'{KeyPath}' could not be read as PEM: {e.Message}";
+                return false;
+            }
+
+            privateKey ??= TryImportDotNetPrivateKeyFromPem(KeyPem);
+
+            if (privateKey is null)
+            {
+                Error = $"'{KeyPath}' holds no private key";
+                return false;
+            }
+
+            var bcLeaf = certificates.FirstOrDefault(cert => PublicKeyMatches(cert, privateKey))
+                             ?? certificates[0];
+
+            using var dotNetLeaf = X509CertificateLoader.LoadCertificate(bcLeaf.GetEncoded());
+
+            return TryBuild(bcLeaf, dotNetLeaf, privateKey, certificates, Source, IsSelfSigned: false, out Identity, out Error);
+
+        }
+
+        private static AsymmetricKeyParameter? TryImportDotNetPrivateKeyFromPem(String Pem)
+        {
+
+            try
+            {
+                using var ecdsa = ECDsa.Create();
+                ecdsa.ImportFromPem(Pem);
+                return PrivateKeyFactory.CreateKey(ecdsa.ExportPkcs8PrivateKey());
+            }
+            catch
+            { }
+
+            try
+            {
+                using var rsa = RSA.Create();
+                rsa.ImportFromPem(Pem);
+                return PrivateKeyFactory.CreateKey(rsa.ExportPkcs8PrivateKey());
+            }
+            catch
+            { }
+
+            return null;
 
         }
 

@@ -46,6 +46,7 @@ namespace cloud.charging.open.NTSServer.Tests
             Assert.That(settings!.TimeSource,          Is.EqualTo(TimeSource.Local));
             Assert.That(settings.NTSKEOverTLS,         Is.True);
             Assert.That(settings.NTSKEPort.ToUInt16(), Is.EqualTo(4460));
+            Assert.That(settings.TLS.IsStore,          Is.True);
             Assert.That(settings.NTPPort.  ToUInt16(), Is.EqualTo(123));
             Assert.That(settings.PlainNTP,             Is.True);
             Assert.That(settings.NTPv5,                Is.False);
@@ -71,6 +72,7 @@ namespace cloud.charging.open.NTSServer.Tests
                   "listen":          "127.0.0.1",
                   "ntsKEOverTLS":    false,
                   "ntsKEPort":       14460,
+                  "tls":             { "fullchain": "/etc/ntsservercli/fullchain.pem", "privateKey": "/etc/ntsservercli/privkey.pem" },
                   "ntpPort":         11123,
                   "plainNTP":        false,
                   "ntpv5":           true,
@@ -93,6 +95,9 @@ namespace cloud.charging.open.NTSServer.Tests
             Assert.That(settings!.Listen.ToString(),                    Is.EqualTo("127.0.0.1"));
             Assert.That(settings.NTSKEOverTLS,                          Is.False);
             Assert.That(settings.NTSKEPort.ToUInt16(),                  Is.EqualTo(14460));
+            Assert.That(settings.TLS.IsStore,                           Is.False);
+            Assert.That(settings.TLS.FullChain,                         Is.EqualTo("/etc/ntsservercli/fullchain.pem"));
+            Assert.That(settings.TLS.PrivateKey,                        Is.EqualTo("/etc/ntsservercli/privkey.pem"));
             Assert.That(settings.NTPPort.  ToUInt16(),                  Is.EqualTo(11123));
             Assert.That(settings.PlainNTP,                              Is.False);
             Assert.That(settings.NTPv5,                                 Is.True);
@@ -134,6 +139,11 @@ namespace cloud.charging.open.NTSServer.Tests
         [TestCase("""{ "rateLimiter": { "burstSize": 8 } }""",                            "nobody knows")]
         [TestCase("""{ "access": { "permit": [] } }""",                                   "nobody knows")]
         [TestCase("""{ "ntpOverTLS": { "tlsPort": 4461 } }""",                            "nobody knows")]
+        [TestCase("""{ "tls": { "cert": "a.pem" } }""",                                   "nobody knows")]
+        [TestCase("""{ "tls": "files" }""",                                               "store")]
+        [TestCase("""{ "tls": 123 }""",                                                   "store")]
+        [TestCase("""{ "tls": { "fullchain": 42 } }""",                                   "is text")]
+        [TestCase("""{ "tls": { "privateKey": "privkey.pem" } }""",                       "fullchain")]
         [TestCase("""{ "ssh": { "enable": true } }""",                                    "nobody knows")]
         [TestCase("""{ "ssh": { "clients": [ { "name": "cs001", "keys": [], "active": true } ] } }""", "nobody knows")]
         [TestCase("""{ "timeSource": "gps" }""",                                          "\"local\" or \"upstream\"")]
@@ -175,6 +185,20 @@ namespace cloud.charging.open.NTSServer.Tests
             Assert.DoesNotThrow(() => parsed = TimeServerSettings.TryParse(JObject.Parse(JSON), out _, out error));
             Assert.That(parsed, Is.False);
             Assert.That(error,  Does.Contain(Says));
+
+        }
+
+        [Test]
+        public void TLSStoreStringAndCombinedBundleAreAccepted()
+        {
+
+            Assert.That(TimeServerSettings.TryParse(JObject.Parse("""{ "tls": "store" }"""), out var storeSettings, out var storeError), Is.True, storeError);
+            Assert.That(storeSettings!.TLS.IsStore, Is.True);
+
+            Assert.That(TimeServerSettings.TryParse(JObject.Parse("""{ "tls": { "fullchain": "certs/bundle.pem" } }"""), out var bundleSettings, out var bundleError), Is.True, bundleError);
+            Assert.That(bundleSettings!.TLS.IsStore,    Is.False);
+            Assert.That(bundleSettings.TLS.FullChain,   Is.EqualTo("certs/bundle.pem"));
+            Assert.That(bundleSettings.TLS.PrivateKey,  Is.Null);
 
         }
 

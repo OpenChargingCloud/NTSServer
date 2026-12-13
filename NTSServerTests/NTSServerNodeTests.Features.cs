@@ -552,6 +552,166 @@ namespace cloud.charging.open.NTSServer.Tests
 
         #endregion
 
+        #region DirectPEMFiles_ServeChainReloadOnSIGHUPAndWatcher_KeepPreviousOnHalfRenewal_AndRefuseHTTPPathChanges()
+
+        [Test]
+        public async Task DirectPEMFiles_ServeChainReloadOnSIGHUPAndWatcher_KeepPreviousOnHalfRenewal_AndRefuseHTTPPathChanges()
+        {
+
+            var directory = Path.Combine(Path.GetTempPath(), "NTSPems-" + Guid.NewGuid().ToString("N")[..10]);
+            var certsDir  = Path.Combine(directory, "certs");
+            Directory.CreateDirectory(certsDir);
+            directories.Add(directory);
+
+            var root         = MakeCA("PEM Root CA");
+            var intermediate = MakeCA("PEM Intermediate CA 1", (root.Certificate, root.PrivateKey));
+            var leaf1        = MakeLeaf("localhost", intermediate.Certificate, intermediate.PrivateKey, "ECDSA");
+
+            var fullchainPath = Path.Combine(certsDir, "fullchain.pem");
+            var privkeyPath   = Path.Combine(certsDir, "privkey.pem");
+
+            File.WriteAllText(fullchainPath, ToPEM(leaf1.Certificate, intermediate.Certificate));
+            File.WriteAllText(privkeyPath,   ToPEM(leaf1.PrivateKey));
+
+            // Configure relative paths beside configuration.json + fast 120 ms watcher for test responsiveness.
+            var configFile = Path.Combine(directory, "configuration.json");
+            var section    = new JObject(
+                                 new JProperty("listen",    "127.0.0.1"),
+                                 new JProperty("ntsKEPort", TestPorts.Free().ToUInt16()),
+                                 new JProperty("ntpPort",   UDPPorts.Free().ToUInt16()),
+                                 new JProperty("hostname",  "localhost"),
+                                 new JProperty("tls",       new JObject(
+                                     new JProperty("fullchain",  "certs/fullchain.pem"),
+                                     new JProperty("privateKey", "certs/privkey.pem")
+                                 ))
+                             );
+            File.WriteAllText(configFile, new JObject(new JProperty(TimeServerSettings.SectionName, section)).ToString());
+
+            var node = new NTSServerNode(
+                           HTTPPort:              TestPorts.Free(),
+                           AccountsPath:          Path.Combine(directory, "accounts"),
+                           ConfigFile:            new cloud.charging.open.protocols.WWCP.Node.Configuration.WWCPConfigFile(configFile),
+                           CertificatesPath:      Path.Combine(directory, "certificates"),
+                           LogToConsole:          false,
+                           BridgeDebugLog:        false,
+                           SSH:                   new cloud.charging.open.protocols.WWCP.Node.SecureShell.SSHSettings(Enabled: false),
+                           TLSFileCheckInterval:  TimeSpan.FromMilliseconds(120)
+                       );
+            nodes.Add(node);
+            await node.Start();
+
+            using var dotNetLeaf1 = X509CertificateLoader.LoadCertificate(leaf1.Certificate.GetEncoded());
+            var fingerprint1      = Convert.ToHexString(SHA256.HashData(dotNetLeaf1.RawData));
+
+            Assert.That(node.Host.Identity.Fingerprint,  Is.EqualTo(fingerprint1));
+            Assert.That(node.Host.Identity.IsSelfSigned, Is.False);
+            Assert.That(node.Host.Identity.Chain,        Has.Count.EqualTo(1));
+            Assert.That(node.Host.Generations,           Is.EqualTo(1));
+            Assert.That(node.LastTLSError,               Is.Null);
+
+            // 1. Verify live TLS 1.3 handshake validates leaf1 + intermediate against root CA alone.
+            using var trustedRoot = X509CertificateLoader.LoadCertificate(root.Certificate.GetEncoded());
+
+            async Task<String> HandshakeLeafFingerprintAsync()
+            {
+
+                String? seen = null;
+
+                var client = new NTSClient(
+                                 DomainName.Parse("localhost"),
+                                 NTSKE_Port:          node.Settings.NTSKEPort,
+                                 NTP_Port:            node.Settings.NTPPort,
+                                 IPVersionPreference: IPVersionPreference.IPv4Only,
+                                 Timeout:             TimeSpan.FromSeconds(10),
+                                 RemoteCertificateValidator: (_, leaf, presentedChain, _, _) => {
+
+                                     if (leaf is null || presentedChain is null)
+                                         return TLSValidationResult.Failed("No certificate presented.");
+
+                                     seen = Convert.ToHexString(SHA256.HashData(leaf.RawData));
+
+                                     using var verify = new X509Chain();
+                                     verify.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                                     verify.ChainPolicy.TrustMode      = X509ChainTrustMode.CustomRootTrust;
+                                     verify.ChainPolicy.CustomTrustStore.Add(trustedRoot);
+                                     verify.ChainPolicy.ExtraStore.AddRange(presentedChain.ChainPolicy.ExtraStore);
+
+                                     return verify.Build(leaf)
+                                                ? TLSValidationResult.Success()
+                                                : TLSValidationResult.Failed("Chain did not verify against PEM Root CA.");
+
+                                 }
+                             );
+
+                var ke = await client.GetNTSKERecords();
+                Assert.That(ke.Success, Is.True, ke.ErrorMessage?.ToString());
+                return seen!;
+
+            }
+
+            Assert.That(await HandshakeLeafFingerprintAsync(), Is.EqualTo(fingerprint1));
+
+            // 2. Half-renewal: replace fullchain.pem with leaf2, leaving privkey.pem on leaf1's key.
+            //    Reload() (SIGHUP) must record the mismatch problem while keeping leaf1 live!
+            var intermediate2 = MakeCA("PEM Intermediate CA 2", (root.Certificate, root.PrivateKey));
+            var leaf2         = MakeLeaf("localhost", intermediate2.Certificate, intermediate2.PrivateKey, "Ed25519");
+            using var dotNetLeaf2 = X509CertificateLoader.LoadCertificate(leaf2.Certificate.GetEncoded());
+            var fingerprint2      = Convert.ToHexString(SHA256.HashData(dotNetLeaf2.RawData));
+
+            File.WriteAllText(fullchainPath, ToPEM(leaf2.Certificate, intermediate2.Certificate));
+
+            await node.Reload();
+
+            Assert.That(node.LastTLSError,              Does.Contain("does not match"));
+            Assert.That(node.StatusJSON()["ntsKE"]!["tls"]!["problem"]!.Value<String>(), Does.Contain("does not match"));
+            Assert.That(node.Host.Identity.Fingerprint, Is.EqualTo(fingerprint1));
+            Assert.That(await HandshakeLeafFingerprintAsync(), Is.EqualTo(fingerprint1));
+
+            // 3. Complete the renewal by writing leaf2's Ed25519 privkey.pem:
+            //    the background content-hash watcher adopts leaf2 + intermediate2 automatically without recreating the server!
+            File.WriteAllText(privkeyPath, ToPEM(leaf2.PrivateKey));
+
+            Assert.That(await WithinASecond(() => node.Host.Identity.Fingerprint == fingerprint2), Is.True);
+            Assert.That(node.LastTLSError,     Is.Null);
+            Assert.That(node.StatusJSON()["ntsKE"]!["tls"]!["problem"]!.Type, Is.EqualTo(JTokenType.Null));
+            Assert.That(node.Host.Generations, Is.EqualTo(1), "TLS identity renewal must swap in place without recreating NornNTSServer");
+            Assert.That(await HandshakeLeafFingerprintAsync(), Is.EqualTo(fingerprint2));
+
+            // 4. Explicit SIGHUP reload ('node.Reload()') swaps to leaf3 (RSA-2048) immediately.
+            var leaf3 = MakeLeaf("localhost", intermediate2.Certificate, intermediate2.PrivateKey, "RSA");
+            using var dotNetLeaf3 = X509CertificateLoader.LoadCertificate(leaf3.Certificate.GetEncoded());
+            var fingerprint3      = Convert.ToHexString(SHA256.HashData(dotNetLeaf3.RawData));
+
+            File.WriteAllText(fullchainPath, ToPEM(leaf3.Certificate, intermediate2.Certificate));
+            File.WriteAllText(privkeyPath,   ToPEM(leaf3.PrivateKey));
+
+            await node.Reload();
+
+            Assert.That(node.Host.Identity.Fingerprint,        Is.EqualTo(fingerprint3));
+            Assert.That(await HandshakeLeafFingerprintAsync(), Is.EqualTo(fingerprint3));
+            Assert.That(node.Host.Generations,                 Is.EqualTo(1));
+
+            // 5. Security: changing "tls" file paths over HTTP / ChangeSettingsAsync is refused,
+            //    while echoing the current "tls" unchanged alongside a normal setting change is allowed.
+            var hijack = await node.ChangeSettingsAsync(
+                             JObject.Parse("""{ "tls": { "fullchain": "/etc/other.pem", "privateKey": null } }"""),
+                             "attacker"
+                         );
+            Assert.That(hijack.IsDone,  Is.False);
+            Assert.That(hijack.Refused, Does.Contain("--ntske-cert"));
+
+            var echoed        = node.Settings.ToJSON();
+            echoed.Remove("ssh");
+            echoed["plainNTP"] = false;
+
+            var allowed = await node.ChangeSettingsAsync(echoed, "admin");
+            Assert.That(allowed.IsDone,         Is.True, allowed.Refused ?? allowed.NotApplied ?? allowed.NotSaved);
+            Assert.That(node.Settings.PlainNTP, Is.False);
+
+        }
+
+        #endregion
+
     }
 
 }
