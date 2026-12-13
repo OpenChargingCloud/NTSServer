@@ -580,6 +580,9 @@ namespace cloud.charging.open.NTSServer.Tests
                                  new JProperty("ntsKEPort", TestPorts.Free().ToUInt16()),
                                  new JProperty("ntpPort",   UDPPorts.Free().ToUInt16()),
                                  new JProperty("hostname",  "localhost"),
+                                 new JProperty("ssh",       new JObject(
+                                     new JProperty("port", TestPorts.Free().ToUInt16())
+                                 )),
                                  new JProperty("tls",       new JObject(
                                      new JProperty("fullchain",  "certs/fullchain.pem"),
                                      new JProperty("privateKey", "certs/privkey.pem")
@@ -707,6 +710,116 @@ namespace cloud.charging.open.NTSServer.Tests
             var allowed = await node.ChangeSettingsAsync(echoed, "admin");
             Assert.That(allowed.IsDone,         Is.True, allowed.Refused ?? allowed.NotApplied ?? allowed.NotSaved);
             Assert.That(node.Settings.PlainNTP, Is.False);
+
+        }
+
+        #endregion
+
+        #region DedicatedNTSSSHListener_RunsWithoutAdminSSH_RefusesShell_EnforcesAccessList_AndRebindsPort()
+
+        [Test]
+        public async Task DedicatedNTSSSHListener_RunsWithoutAdminSSH_RefusesShell_EnforcesAccessList_AndRebindsPort()
+        {
+
+            var clientKey = SshHostKey.GenerateEd25519();
+            var rootKey   = SshHostKey.GenerateEd25519();
+            var clientLine = SshPublicKey.FromHostKey(clientKey, "cs001").ToAuthorizedKeyLine();
+
+            // Admin SSH is completely OFF; the dedicated time-service SSH listener runs independently!
+            var node = await Started(
+                           new JObject(
+                               new JProperty("ssh", new JObject(
+                                   new JProperty("enabled", true),
+                                   new JProperty("ntp",     true),
+                                   new JProperty("clients", new JArray(
+                                       new JObject(
+                                           new JProperty("name", "cs001"),
+                                           new JProperty("keys", new JArray(clientLine))
+                                       )
+                                   ))
+                               ))
+                           ),
+                           SSH: new cloud.charging.open.protocols.WWCP.Node.SecureShell.SSHSettings(Enabled: false)
+                       );
+
+            Assert.That(node.SSHPort,                  Is.Null, "admin SSH should be off");
+            Assert.That(node.Host.IsServingNTSSSH,     Is.True);
+            Assert.That(node.NTSSSHPort.ToUInt16(),    Is.GreaterThan(0));
+            Assert.That(node.NTSSSHHostKey,            Does.StartWith("ssh-ed25519 SHA256:"));
+            Assert.That(File.Exists(Path.Combine(node.Directory, SecureShell.NTSSSHServer.HostKeyFileName)), Is.True);
+
+            // 1. NTS client gets NTS-KE and NTP over SSH on the dedicated listener.
+            await using (var ssh = await ConnectOverSSH(node, "cs001", clientKey))
+            {
+                var client = ClientOf(node);
+                var ke     = await client.GetNTSKERecordsOverSSH(ssh);
+                Assert.That(ke.Success, Is.True, ke.ErrorMessage?.ToString());
+
+                await using var channel = await NTPOverSSHChannel.OpenAsync(ssh);
+                var query = await client.QueryTimeOverSSH(channel, Timeout: TimeSpan.FromSeconds(5));
+                Assert.That(query.Success, Is.True, query.ErrorMessage);
+            }
+
+            // 2. Even an admin account ('root' with ntske:run) is strictly confined on the dedicated listener:
+            //    NTS-KE works, but interactive shell / exec are refused.
+            var added = await node.AuthorizeSSHKey(WWCPNode.DefaultAdminUser, SshPublicKey.FromHostKey(rootKey).ToAuthorizedKeyLine());
+            Assert.That(added.IsAdded, Is.True, added.Reason);
+
+            await using (var rootSsh = await ConnectOverSSH(node, WWCPNode.DefaultAdminUser.ToString(), rootKey))
+            {
+                var ke = await ClientOf(node).GetNTSKERecordsOverSSH(rootSsh);
+                Assert.That(ke.Success, Is.True, ke.ErrorMessage?.ToString());
+
+                Assert.That(async () => await rootSsh.OpenShell(), Throws.Exception, "dedicated NTS-SSH listener must never grant a shell");
+                Assert.That(async () => await rootSsh.Execute("timeServer"), Throws.Exception, "dedicated NTS-SSH listener must never grant exec");
+                Assert.That(async () => await rootSsh.OpenSFTPClient(), Throws.Exception, "dedicated NTS-SSH listener must never grant SFTP");
+            }
+
+            // 3. ntsServer.access deny blocks new connections on the dedicated NTS-SSH listener.
+            var denied = await node.ChangeSettingsAsync(
+                             new JObject(new JProperty("access", new JObject(new JProperty("deny", new JArray("127.0.0.0/8"))))),
+                             "tester"
+                         );
+            Assert.That(denied.IsDone, Is.True, denied.Refused ?? denied.NotApplied ?? denied.NotSaved);
+            Assert.That(async () => await ConnectOverSSH(node, "cs001", clientKey), Throws.Exception);
+
+            var allowed = await node.ChangeSettingsAsync(
+                              new JObject(new JProperty("access", JValue.CreateNull())),
+                              "tester"
+                          );
+            Assert.That(allowed.IsDone, Is.True, allowed.Refused ?? allowed.NotApplied ?? allowed.NotSaved);
+
+            // 4. Live port change via PUT /api/v1/ntsServer/ssh moves the dedicated listener;
+            //    an occupied port returns 409 Conflict and keeps the running listener intact.
+            using var admin = new HttpClient();
+            admin.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
+                                                            "Basic",
+                                                            Convert.ToBase64String(Encoding.UTF8.GetBytes($"{WWCPNode.DefaultAdminUser}:{node.GeneratedPassword}"))
+                                                        );
+
+            var newPort  = TestPorts.Free();
+            var moved    = await admin.PutAsync($"{node.APIURL}v1/ntsServer/ssh",
+                                                new StringContent($$"""{ "port": {{newPort}} }""", Encoding.UTF8, "application/json"));
+            var movedDoc = JObject.Parse(await moved.Content.ReadAsStringAsync());
+
+            Assert.That((Int32) moved.StatusCode,          Is.EqualTo(200), movedDoc.ToString());
+            Assert.That(movedDoc["port"]!.Value<Int32>(),  Is.EqualTo(newPort.ToInt32()));
+            Assert.That(node.NTSSSHPort,                   Is.EqualTo(newPort));
+
+            await using (var sshMoved = await ConnectOverSSH(node, "cs001", clientKey))
+            {
+                var ke = await ClientOf(node).GetNTSKERecordsOverSSH(sshMoved);
+                Assert.That(ke.Success, Is.True, ke.ErrorMessage?.ToString());
+            }
+
+            using var occupied = new TcpListener(System.Net.IPAddress.Loopback, 0);
+            occupied.Start();
+            var occupiedPort = ((IPEndPoint) occupied.LocalEndpoint).Port;
+
+            var conflict = await admin.PutAsync($"{node.APIURL}v1/ntsServer/ssh",
+                                                new StringContent($$"""{ "port": {{occupiedPort}} }""", Encoding.UTF8, "application/json"));
+            Assert.That((Int32) conflict.StatusCode, Is.EqualTo(409));
+            Assert.That(node.NTSSSHPort,             Is.EqualTo(newPort));
 
         }
 

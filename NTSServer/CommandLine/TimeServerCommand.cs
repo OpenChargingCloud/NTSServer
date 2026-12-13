@@ -123,9 +123,9 @@ namespace cloud.charging.open.NTSServer.CommandLine
                 lines.Add("NTS-KE (TLS)    switched off");
 
             lines.Add($"NTS-KE (SSH)    " + (node.NTSKEOverSSH
-                                                 ? $"{node.SSHURL}, subsystem {NTSKE_SSH.SubsystemName}, {node.SSHClients.Clients.Count} NTS client(s)"
-                                                 : settings.SSHEnabled ? "switched on, but the SSH server is off" : "switched off"));
-            lines.Add($"                host key {node.SSHHostKey ?? "not known yet"}");
+                                                 ? $"{node.NTSSSHURL}, subsystem {NTSKE_SSH.SubsystemName}, {node.SSHClients.Clients.Count} NTS client(s)"
+                                                 : "switched off"));
+            lines.Add($"                host key {node.NTSSSHHostKey ?? "not known yet"}");
 
             lines.Add($"NTP             UDP {TimeServerSettings.TextOf(settings.Listen)}:{settings.NTPPort}" +
                       (!settings.PlainNTP ? ", NTP+NTS alone" : "") +
@@ -137,10 +137,8 @@ namespace cloud.charging.open.NTSServer.CommandLine
                 lines.Add($"NTP (TLS)       TCP {TimeServerSettings.TextOf(settings.Listen)}:{ntpOverTLSPort}" +
                           (settings.NTPOverTLS.ClientCertificates ? ", client certificate required" : ""));
 
-            if (settings.SSHNTP || node.NTPOverSSH)
-                lines.Add($"NTP (SSH)       " + (node.NTPOverSSH
-                                                     ? $"{node.SSHURL}, subsystem {NTPOverSSH.SubsystemName}"
-                                                     : "switched on, but the SSH server is off"));
+            if (node.NTPOverSSH)
+                lines.Add($"NTP (SSH)       {node.NTSSSHURL}, subsystem {NTPOverSSH.SubsystemName}");
 
             if (!settings.Access.IsEveryone)
                 lines.Add($"access          allow {(settings.Access.Allow.Count == 0 ? "all" : String.Join(", ", settings.Access.Allow))}; " +

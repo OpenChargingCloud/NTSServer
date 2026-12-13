@@ -33,11 +33,12 @@ function ssh(): Record<string, unknown> {
     return {
         enabled,
         served:        enabled,
+        port:          4462,
         subsystem:     'ntske/1@open.charging.cloud',
         ntp,
         ntpServed:     ntp,
         ntpSubsystem:  'ntp@open.charging.cloud',
-        url:           'ssh://192.168.1.2:22361',
+        url:           'ssh://0.0.0.0:4462',
         hostKey:       'SHA256:host',
         clients:    clients.map(client => ({
                         name:      client.name,
@@ -217,15 +218,15 @@ describe('the NTS clients', () => {
 
     });
 
-    it('says where the SSH server listens on this machine only', async () => {
+    it('says where the time server listens on this machine only', async () => {
 
         enabled = true;
         clients = [];
 
         const root = await open(ntsClientsPage, '/ntsServer/clients', [ 'timeserver:read' ],
-                                () => ({ ...ssh(), url: 'ssh://127.0.0.1:22361' }), root => root.querySelector('#ssh-served') !== null);
+                                () => ({ ...ssh(), url: 'ssh://127.0.0.1:4462' }), root => root.querySelector('#ssh-served') !== null);
 
-        assert.match(root.querySelector('#ssh-only-here')!.textContent!, /--any/);
+        assert.match(root.querySelector('#ssh-only-here')!.textContent!, /--listen/);
 
     });
 

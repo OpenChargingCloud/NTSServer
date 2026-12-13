@@ -54,6 +54,7 @@ namespace cloud.charging.open.NTSServer.Tests
             Assert.That(settings.Access.IsEveryone,    Is.True);
             Assert.That(settings.NTPOverTLS.IsEnabled, Is.False);
             Assert.That(settings.SSHEnabled,           Is.True);
+            Assert.That(settings.SSHPort.  ToUInt16(), Is.EqualTo(4462));
             Assert.That(settings.SSHNTP,               Is.False);
             Assert.That(settings.SSHClients,           Is.Empty);
             Assert.That(settings.Upstream.Group,       Is.EqualTo("legal"));
@@ -86,7 +87,7 @@ namespace cloud.charging.open.NTSServer.Tests
                   "rateLimiter":     { "minimumIntervalSeconds": 1.5, "burst": 12, "kissIntervalSeconds": 45, "maxKissesPerSecond": 6.5 },
                   "access":          { "allow": [ "192.168.1.0/24", "fd00::/64" ], "deny": [ "0.0.0.0/0", "::/0" ] },
                   "ntpOverTLS":      { "port": 14461, "clientCertificates": true, "idleTimeoutSeconds": 45 },
-                  "ssh":             { "enabled": false, "ntp": true, "clients": [ { "name": "cs001", "keys": [ "{{key}}" ] } ] }
+                  "ssh":             { "enabled": false, "port": 14462, "ntp": true, "clients": [ { "name": "cs001", "keys": [ "{{key}}" ] } ] }
                 }
                 """);
 
@@ -124,6 +125,7 @@ namespace cloud.charging.open.NTSServer.Tests
             Assert.That(settings.NTPOverTLS.ClientCertificates,         Is.True);
             Assert.That(settings.NTPOverTLS.EffectiveIdleTimeout,       Is.EqualTo(TimeSpan.FromSeconds(45)));
             Assert.That(settings.SSHEnabled,                            Is.False);
+            Assert.That(settings.SSHPort.ToUInt16(),                    Is.EqualTo(14462));
             Assert.That(settings.SSHNTP,                                Is.True);
             Assert.That(settings.SSHClients.Single().Name,              Is.EqualTo("cs001"));
 
@@ -174,6 +176,10 @@ namespace cloud.charging.open.NTSServer.Tests
         [TestCase("""{ "ntpOverTLS": { "idleTimeoutSeconds": 0 } }""",                    "idleTimeoutSeconds")]
         [TestCase("""{ "ntpServer": "a:b:c:d" }""",                                       "ntpServer")]
         [TestCase("""{ "ssh": { "ntp": "on" } }""",                                       "true or false")]
+        [TestCase("""{ "ssh": { "port": "4462" } }""",                                    "a port")]
+        [TestCase("""{ "ssh": { "port": 0 } }""",                                         "a port")]
+        [TestCase("""{ "ssh": { "port": 4460 } }""",                                      "cannot share the same TCP port")]
+        [TestCase("""{ "ntpOverTLS": { "port": 4462 } }""",                               "cannot share the same TCP port")]
         [TestCase("""{ "ssh": { "clients": [ { "name": ".x", "keys": [] } ] } }""",       "can not name")]
         [TestCase("""{ "ssh": { "clients": [ { "name": "cs001", "keys": [ "no key at all" ] } ] } }""", "authorized_keys")]
         public void WhatCannotBeFollowedIsRefused(String JSON, String Says)

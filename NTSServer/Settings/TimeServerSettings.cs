@@ -339,7 +339,7 @@ namespace cloud.charging.open.NTSServer
     ///   "rateLimiter":     { "minimumIntervalSeconds": 2, "burst": 8 },
     ///   "access":          { "allow": [], "deny": [] },
     ///   "ntpOverTLS":      { "port": null, "clientCertificates": false, "idleTimeoutSeconds": 30 },
-    ///   "ssh":             { "enabled": true, "ntp": false,
+    ///   "ssh":             { "enabled": true, "port": 4462, "ntp": false,
     ///                        "clients": [ { "name": "cs001", "keys": [ "ssh-ed25519 AAAA... cs001" ] } ] }
     /// }
     /// </code>
@@ -365,6 +365,11 @@ namespace cloud.charging.open.NTSServer
         /// The UDP port of NTP: 123.
         /// </summary>
         public static readonly IPPort  DefaultNTPPort    = IPPort.NTP;
+
+        /// <summary>
+        /// The TCP port of the dedicated NTS-KE / NTP over SSH listener: 4462.
+        /// </summary>
+        public static readonly IPPort  DefaultNTSSSHPort = IPPort.Parse(4462);
 
         private static readonly HashSet<String> knownKeys = [
             "listen", "ntsKEOverTLS", "ntsKEPort", "tls", "ntpPort", "plainNTP", "ntpv5", "interleavedMode",
@@ -397,7 +402,7 @@ namespace cloud.charging.open.NTSServer
         ];
 
         private static readonly HashSet<String> knownSSHKeys = [
-            "enabled", "ntp", "clients"
+            "enabled", "port", "ntp", "clients"
         ];
 
         private static readonly HashSet<String> knownClientKeys = [
@@ -509,14 +514,20 @@ namespace cloud.charging.open.NTSServer
         public NTPOverTLSSettings            NTPOverTLS       { get; init; } = NTPOverTLSSettings.Default;
 
         /// <summary>
-        /// Whether NTS-KE is also served over SSH, as the subsystem
-        /// "ntske/1@open.charging.cloud" of the node's SSH server.
+        /// Whether NTS-KE is served over SSH on the dedicated time-service SSH
+        /// listener (subsystem "ntske/1@open.charging.cloud").
         /// </summary>
         public Boolean                       SSHEnabled       { get; init; } = true;
 
         /// <summary>
-        /// Whether NTP itself is also served over SSH, as the subsystem
-        /// "ntp@open.charging.cloud" of the node's SSH server.
+        /// The TCP port of the dedicated NTS-KE / NTP over SSH listener, bound
+        /// on <see cref="Listen"/> (default: 4462).
+        /// </summary>
+        public IPPort                        SSHPort          { get; init; } = DefaultNTSSSHPort;
+
+        /// <summary>
+        /// Whether NTP itself is also served over SSH on the dedicated
+        /// time-service SSH listener (subsystem "ntp@open.charging.cloud").
         /// </summary>
         public Boolean                       SSHNTP           { get; init; }
 
@@ -1043,6 +1054,7 @@ namespace cloud.charging.open.NTSServer
                     return false;
 
                 if (!TryReadBoolean(ssh, "enabled", true,  $"\"ssh\" of the \"{SectionName}\" section", out var enabled, out Error) ||
+                    !TryParsePort  (ssh, "port",           $"\"ssh\" of the \"{SectionName}\" section", out var sshPort, out Error) ||
                     !TryReadBoolean(ssh, "ntp",     false, $"\"ssh\" of the \"{SectionName}\" section", out var sshNTP,  out Error))
                 {
                     return false;
@@ -1079,9 +1091,27 @@ namespace cloud.charging.open.NTSServer
 
                 settings = settings with {
                                SSHEnabled  = enabled,
+                               SSHPort     = sshPort ?? settings.SSHPort,
                                SSHNTP      = sshNTP,
                                SSHClients  = clients
                            };
+
+            }
+
+            if (settings.SSHEnabled || settings.SSHNTP)
+            {
+
+                if (settings.NTSKEOverTLS && settings.SSHPort == settings.NTSKEPort)
+                {
+                    Error = $"\"ssh\".\"port\" and \"ntsKEPort\" of the \"{SectionName}\" section cannot share the same TCP port ({settings.SSHPort}).";
+                    return false;
+                }
+
+                if (settings.NTPOverTLS.Port is IPPort ntpTLSPort && settings.SSHPort == ntpTLSPort)
+                {
+                    Error = $"\"ssh\".\"port\" and \"ntpOverTLS\".\"port\" of the \"{SectionName}\" section cannot share the same TCP port ({settings.SSHPort}).";
+                    return false;
+                }
 
             }
 
@@ -1238,6 +1268,7 @@ namespace cloud.charging.open.NTSServer
 
             => new (
                    new JProperty("enabled",  SSHEnabled),
+                   new JProperty("port",     SSHPort.ToUInt16()),
                    new JProperty("ntp",      SSHNTP),
                    new JProperty("clients",  new JArray(SSHClients.Select(client => client.ToJSON())))
                );

@@ -94,6 +94,7 @@ namespace cloud.charging.open.NTSServer.Tests
 
             var configuration = JObject.Parse(File.ReadAllText(configFile));
             configuration[TimeServerSettings.SectionName]!["ntsKEPort"] = TestPorts.Free().ToUInt16();
+            ((JObject) configuration[TimeServerSettings.SectionName]!["ssh"]!)["port"] = TestPorts.Free().ToUInt16();
             File.WriteAllText(configFile, configuration.ToString());
 
             var again = new NTSServerNode(

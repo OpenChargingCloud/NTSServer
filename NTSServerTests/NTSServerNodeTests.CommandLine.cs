@@ -83,7 +83,7 @@ namespace cloud.charging.open.NTSServer.Tests
 
             Assert.That(added.IsAdded, Is.True, added.Reason);
 
-            var client = await ConnectOverSSH(Node, Account, key);
+            var client = await ConnectAdminSSH(Node, Account, key);
             var shell  = await client.OpenShell(new SshPty("xterm", new SshWindowSize(160, 40), new Dictionary<Byte, UInt32>()));
             var screen = new SSHScreen(shell, $"nts:{Node.HTTPPort}> ");
 

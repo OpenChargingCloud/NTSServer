@@ -150,8 +150,6 @@ namespace cloud.charging.open.NTSServer
         /// </summary>
         public static readonly      TimeSpan  DefaultTLSFileCheckInterval  = TimeSpan.FromSeconds(10);
 
-        private          Boolean                                         ntskeOverSSHServed;
-        private          Boolean                                         ntpOverSSHServed;
         private readonly Func<TimeServerSettings, TimeServerSettings>?   commandLine;
         private readonly SemaphoreSlim                                   settingsGate         = new (1, 1);
         private readonly SemaphoreSlim                                   tlsReloadGate        = new (1, 1);
@@ -202,18 +200,43 @@ namespace cloud.charging.open.NTSServer
         public NTSServerHTTPAPI     API           { get; }
 
         /// <summary>
-        /// Whether NTS-KE is served over SSH now: switched on in the section,
-        /// and the node's SSH server running.
+        /// Whether NTS-KE over SSH is switched on (served on the dedicated
+        /// time-service SSH listener on <see cref="NTSSSHPort"/> whenever the
+        /// time server is answering, independent of the admin SSH server).
         /// </summary>
         public Boolean              NTSKEOverSSH
-            => ntskeOverSSHServed && SSHEnabled;
+            => Settings.SSHEnabled;
 
         /// <summary>
-        /// Whether NTP over SSH is served now: switched on in the section, and
-        /// the node's SSH server running.
+        /// Whether NTP over SSH is switched on (served on the dedicated
+        /// time-service SSH listener on <see cref="NTSSSHPort"/> whenever the
+        /// time server is answering, independent of the admin SSH server).
         /// </summary>
         public Boolean              NTPOverSSH
-            => ntpOverSSHServed && SSHEnabled;
+            => Settings.SSHNTP;
+
+        /// <summary>
+        /// The TCP port of the dedicated NTS-KE / NTP over SSH listener
+        /// (on <see cref="TimeServerSettings.Listen"/>).
+        /// </summary>
+        public IPPort               NTSSSHPort
+            => Settings.SSHPort;
+
+        /// <summary>
+        /// The dedicated Ed25519 host key of the NTS-KE / NTP over SSH listener
+        /// ("ssh-ed25519 SHA256:...").
+        /// </summary>
+        public String?              NTSSSHHostKey
+            => Host.NTSSSHHostKey;
+
+        /// <summary>
+        /// Where NTS-KE / NTP over SSH is reached ("ssh://0.0.0.0:4462"), or
+        /// null when both subsystems are switched off.
+        /// </summary>
+        public String?              NTSSSHURL
+            => (Settings.SSHEnabled || Settings.SSHNTP)
+                   ? FormatSSHURL(Settings.Listen, Settings.SSHPort)
+                   : null;
 
         /// <summary>
         /// The direct PEM file(s) NTS-KE over TLS and NTP over TLS read their
@@ -380,26 +403,32 @@ namespace cloud.charging.open.NTSServer
 
             #endregion
 
-            #region NTS-KE and NTP over SSH: the subsystems, and the machines let in for them
+            #region NTS-KE and NTP over SSH: dedicated time-service SSH listener
 
             this.SSHClients = new NTSClientSSHSignIns(
                                   Settings.SSHClients,
                                   NTSKE_SSH.SubsystemName,
-                                  () => NTSKEOverSSH,
+                                  () => Settings.SSHEnabled,
                                   this.Clock,
                                   org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName,
-                                  () => NTPOverSSH
+                                  () => Settings.SSHNTP
                               );
 
             this.SSHClients.OnNotice += (level, message) => this.Log.Log(level, message, "ntsserver", "ssh", "auth");
 
-            AddSSHSignIns(SSHClients);
-
-            if (Settings.SSHEnabled)
-                ServeKeyExchangeOverSSH();
-
-            if (Settings.SSHNTP)
-                ServeTimeOverSSH();
+            this.Host.SSHServer = new NTSSSHServer(
+                                      Directory:           Directory,
+                                      Clients:             this.SSHClients,
+                                      ExtAPI:              this.ExtAPI,
+                                      AccountMayRunNTSKE:  user => IsAllowed(user, [ Permission.Run(NTSServerAccess.KeyExchange) ]),
+                                      ServeNTSKE:          this.Host.ServeSSHSubsystemAsync,
+                                      ServeNTP:            this.Host.ServeNTPOverSSHAsync,
+                                      IsNTSKEEnabled:      () => Settings.SSHEnabled,
+                                      IsNTPEnabled:        () => Settings.SSHNTP,
+                                      RecheckEvery:        () => SSHSessionRecheckEvery,
+                                      Clock:               this.Clock,
+                                      Log:                 this.Log
+                                  );
 
             #endregion
 
@@ -622,78 +651,20 @@ namespace cloud.charging.open.NTSServer
 
         #endregion
 
-        #region (private) ServeKeyExchangeOverSSH() / ServeTimeOverSSH()
+        #region (private static) FormatSSHURL(Listen, Port)
 
-        /// <summary>
-        /// NTS-KE on the node's SSH server, answered by whichever Norn server
-        /// answers now.
-        /// </summary>
-        /// <remarks>
-        /// Not the node's ServeNTSKEOverSSH(Server), which hands every session to
-        /// the one Norn server it was given: this one is made anew where its
-        /// ports, address or settings change, and a subsystem bound to the first
-        /// would answer with a server that is gone. The host hands every session
-        /// to the one running at the time - and to nobody while none runs.
-        /// </remarks>
-        private void ServeKeyExchangeOverSSH()
+        private static String FormatSSHURL(IPAddress  Listen,
+                                           IPPort     Port)
         {
 
-            if (ntskeOverSSHServed)
-                return;
+            if (Listen is IPvXAddress)
+                return $"ssh://[::]:{Port}";
 
-            AddSSHSubsystem(new SSHSubsystem(
-                                NTSKE_SSH.SubsystemName,
-                                NTSKEOverSSHLabel,
-                                Host.ServeSSHSubsystemAsync,
-                                Permission.Run(NTSServerAccess.KeyExchange)
-                            ));
+            var text = Listen.ToString() ?? "";
 
-            ntskeOverSSHServed = true;
-
-        }
-
-        private void StopServingKeyExchangeOverSSH()
-        {
-
-            if (!ntskeOverSSHServed)
-                return;
-
-            ntskeOverSSHServed = false;
-
-            StopServingNTSKEOverSSH();
-
-        }
-
-        /// <summary>
-        /// NTP itself on the node's SSH server (subsystem "ntp@open.charging.cloud"),
-        /// answered by whichever Norn server answers now.
-        /// </summary>
-        private void ServeTimeOverSSH()
-        {
-
-            if (ntpOverSSHServed)
-                return;
-
-            AddSSHSubsystem(new SSHSubsystem(
-                                org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName,
-                                NTPOverSSHLabel,
-                                Host.ServeNTPOverSSHAsync,
-                                Permission.Run(NTSServerAccess.KeyExchange)
-                            ));
-
-            ntpOverSSHServed = true;
-
-        }
-
-        private void StopServingTimeOverSSH()
-        {
-
-            if (!ntpOverSSHServed)
-                return;
-
-            ntpOverSSHServed = false;
-
-            RemoveSSHSubsystem(org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName);
+            return Listen.IsIPv6 && !Listen.IsIPv4
+                       ? $"ssh://[{text}]:{Port}"
+                       : $"ssh://{text}:{Port}";
 
         }
 
@@ -722,6 +693,9 @@ namespace cloud.charging.open.NTSServer
 
             if (Host.Settings.NTPOverTLS.Port is IPPort ntpOverTLSPort)
                 HandedOverSocketsFor(ntpOverTLSPort, SocketType.Stream, "NTP over TLS");
+
+            if (Host.Settings.SSHEnabled || Host.Settings.SSHNTP)
+                HandedOverSocketsFor(Host.Settings.SSHPort, SocketType.Stream, "NTS-KE over SSH");
 
             Host.HandedOverSockets = (port, socketType) => [ .. HandedOverSockets.AllFor(port, socketType).Select(handedOver => handedOver.Socket) ];
 
@@ -910,32 +884,16 @@ namespace cloud.charging.open.NTSServer
 
             if (Settings.SSHEnabled || Settings.SSHNTP)
             {
-                if (SSHEnabled)
-                {
 
-                    var offered = String.Join(" and ", new[] {
-                                      Settings.SSHEnabled ? $"NTS-KE (subsystem {NTSKE_SSH.SubsystemName})" : null,
-                                      Settings.SSHNTP     ? $"NTP (subsystem {org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName})" : null
-                                  }.Where(text => text is not null));
+                var offered = String.Join(" and ", new[] {
+                                  Settings.SSHEnabled ? $"NTS-KE (subsystem {NTSKE_SSH.SubsystemName})" : null,
+                                  Settings.SSHNTP     ? $"NTP (subsystem {org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName})" : null
+                              }.Where(text => text is not null));
 
-                    Log.Notice($"{offered} served over SSH: {SSHURL}, host key {SSHHostKey ?? "not known yet"} " +
-                               $"({SSHClients.Clients.Count(client => client.Enabled && client.Keys.Count > 0)} NTS client(s) with a key, and every account allowed to run '{NTSServerAccess.KeyExchange}').",
-                               "ntsserver", "ssh");
+                Log.Notice($"{offered} over SSH: {NTSSSHURL}, host key {NTSSSHHostKey ?? "not known yet"} " +
+                           $"({SSHClients.Clients.Count(client => client.Enabled && client.Keys.Count > 0)} NTS client(s) with a key, and every account allowed to run '{NTSServerAccess.KeyExchange}').",
+                           "ntsserver", "ssh");
 
-                    // The SSH server listens where the web interface does, and
-                    // that is the loopback address unless the start said --any:
-                    // NTS-KE over TLS and NTP reach the network, and the same
-                    // key exchange over SSH would reach nobody but this machine.
-                    if (SSHURL is String sshURL &&
-                        (sshURL.Contains("127.0.0.1") || sshURL.Contains("[::1]") || sshURL.Contains("localhost")))
-                        Log.Notice("The SSH subsystems reach this machine only: the SSH server listens where the web interface does, on the loopback address. " +
-                                   "Start with --any to offer them in the network.",
-                                   "ntsserver", "ssh");
-
-                }
-                else
-                    Log.Warning("NTS-KE / NTP over SSH is switched on, but the SSH server of this node is off - so nobody can reach it. Switch SSH on in the \"ssh\" section, or leave out --no-ssh.",
-                                "ntsserver", "ssh");
             }
 
             Upstream?.Start();
@@ -988,7 +946,7 @@ namespace cloud.charging.open.NTSServer
             SSHClients.Set(clients);
 
             // Whoever is no longer let in is ended now rather than at the next check.
-            RecheckSSHSessions();
+            Host.RecheckNTSSSHSessions();
 
             return true;
 
@@ -996,35 +954,54 @@ namespace cloud.charging.open.NTSServer
 
         #endregion
 
-        #region TrySetSSHEnabled(Enabled, out Error) / TrySetSSHNTP(Enabled, out Error)
+        #region TrySetSSHEnabled / TrySetSSHNTP / TrySetSSHPort
 
         /// <summary>
         /// Serve NTS-KE over SSH from now on, or not - kept in the "ssh" of the
-        /// "ntsServer" section.
+        /// "ntsServer" section, starting or stopping the dedicated SSH listener
+        /// as needed.
         /// </summary>
         public Boolean TrySetSSHEnabled(Boolean                           Enabled,
                                         [NotNullWhen(false)] out String?  Error)
         {
 
-            var updated = Settings with { SSHEnabled = Enabled };
+            var (ok, error) = TrySetSSHEnabledAsync(Enabled).GetAwaiter().GetResult();
+            Error = error;
+            return ok;
+
+        }
+
+        public async Task<(Boolean Ok, String? Error)> TrySetSSHEnabledAsync(Boolean Enabled)
+        {
+
+            var before  = Settings;
+            var updated = before with { SSHEnabled = Enabled };
+
+            if (Enabled)
+            {
+                if (updated.NTSKEOverTLS && updated.SSHPort == updated.NTSKEPort)
+                    return (false, $"NTS-KE over SSH and NTS-KE over TLS cannot share the same TCP port ({updated.SSHPort}).");
+                if (updated.NTPOverTLS.Port is IPPort tlsPort && updated.SSHPort == tlsPort)
+                    return (false, $"NTS-KE over SSH and NTP over TLS cannot share the same TCP port ({updated.SSHPort}).");
+            }
+
+            if (await Host.ReconfigureSSHAsync(updated) is String problem)
+                return (false, problem);
 
             if (!ConfigFile.TryMergeSection(TimeServerSettings.SectionName,
                                             new JObject(new JProperty("ssh", updated.SSHToJSON())),
-                                            out Error))
-                return false;
+                                            out var saveError))
+            {
+                await Host.ReconfigureSSHAsync(before);
+                return (false, saveError);
+            }
 
             Settings = updated;
-
-            if (Enabled)
-                ServeKeyExchangeOverSSH();
-            else
-                StopServingKeyExchangeOverSSH();
-
-            RecheckSSHSessions();
+            Host.RecheckNTSSSHSessions();
 
             Log.Notice($"NTS-KE over SSH is switched {(Enabled ? "on" : "off")}.", "ntsserver", "ssh");
 
-            return true;
+            return (true, null);
 
         }
 
@@ -1036,25 +1013,80 @@ namespace cloud.charging.open.NTSServer
                                     [NotNullWhen(false)] out String?  Error)
         {
 
-            var updated = Settings with { SSHNTP = Enabled };
+            var (ok, error) = TrySetSSHNTPAsync(Enabled).GetAwaiter().GetResult();
+            Error = error;
+            return ok;
+
+        }
+
+        public async Task<(Boolean Ok, String? Error)> TrySetSSHNTPAsync(Boolean Enabled)
+        {
+
+            var before  = Settings;
+            var updated = before with { SSHNTP = Enabled };
+
+            if (Enabled)
+            {
+                if (updated.NTSKEOverTLS && updated.SSHPort == updated.NTSKEPort)
+                    return (false, $"NTP over SSH and NTS-KE over TLS cannot share the same TCP port ({updated.SSHPort}).");
+                if (updated.NTPOverTLS.Port is IPPort tlsPort && updated.SSHPort == tlsPort)
+                    return (false, $"NTP over SSH and NTP over TLS cannot share the same TCP port ({updated.SSHPort}).");
+            }
+
+            if (await Host.ReconfigureSSHAsync(updated) is String problem)
+                return (false, problem);
 
             if (!ConfigFile.TryMergeSection(TimeServerSettings.SectionName,
                                             new JObject(new JProperty("ssh", updated.SSHToJSON())),
-                                            out Error))
-                return false;
+                                            out var saveError))
+            {
+                await Host.ReconfigureSSHAsync(before);
+                return (false, saveError);
+            }
 
             Settings = updated;
-
-            if (Enabled)
-                ServeTimeOverSSH();
-            else
-                StopServingTimeOverSSH();
-
-            RecheckSSHSessions();
+            Host.RecheckNTSSSHSessions();
 
             Log.Notice($"NTP over SSH is switched {(Enabled ? "on" : "off")}.", "ntsserver", "ssh");
 
-            return true;
+            return (true, null);
+
+        }
+
+        /// <summary>
+        /// Move the dedicated NTS-KE / NTP over SSH listener to <paramref name="Port"/>
+        /// live, rolling back if the port is already taken.
+        /// </summary>
+        public async Task<(Boolean Ok, Boolean PortTaken, String? Error)> TrySetSSHPortAsync(IPPort Port)
+        {
+
+            var before  = Settings;
+            var updated = before with { SSHPort = Port };
+
+            if (updated.SSHEnabled || updated.SSHNTP)
+            {
+                if (updated.NTSKEOverTLS && updated.SSHPort == updated.NTSKEPort)
+                    return (false, false, $"NTS-KE over SSH and NTS-KE over TLS cannot share the same TCP port ({updated.SSHPort}).");
+                if (updated.NTPOverTLS.Port is IPPort tlsPort && updated.SSHPort == tlsPort)
+                    return (false, false, $"NTS-KE over SSH and NTP over TLS cannot share the same TCP port ({updated.SSHPort}).");
+            }
+
+            if (await Host.ReconfigureSSHAsync(updated) is String problem)
+                return (false, true, problem);
+
+            if (!ConfigFile.TryMergeSection(TimeServerSettings.SectionName,
+                                            new JObject(new JProperty("ssh", updated.SSHToJSON())),
+                                            out var saveError))
+            {
+                await Host.ReconfigureSSHAsync(before);
+                return (false, false, saveError);
+            }
+
+            Settings = updated;
+
+            Log.Notice($"NTS-KE / NTP over SSH listens on TCP port {Port} from now on.", "ntsserver", "ssh");
+
+            return (true, false, null);
 
         }
 
@@ -1127,6 +1159,7 @@ namespace cloud.charging.open.NTSServer
                 Settings    = requested with {
                                   TLS         = now.TLS,
                                   SSHEnabled  = now.SSHEnabled,
+                                  SSHPort     = now.SSHPort,
                                   SSHNTP      = now.SSHNTP,
                                   SSHClients  = now.SSHClients
                               };
@@ -1450,13 +1483,14 @@ namespace cloud.charging.open.NTSServer
                        )),
                        new JProperty("ssh",           new JObject(
                            new JProperty("enabled",       Settings.SSHEnabled),
-                           new JProperty("served",        NTSKEOverSSH),
+                           new JProperty("port",          Settings.SSHPort.ToUInt16()),
+                           new JProperty("served",        Host.IsServing && Settings.SSHEnabled),
                            new JProperty("subsystem",     NTSKE_SSH.SubsystemName),
                            new JProperty("ntp",           Settings.SSHNTP),
-                           new JProperty("ntpServed",     NTPOverSSH),
+                           new JProperty("ntpServed",     Host.IsServing && Settings.SSHNTP),
                            new JProperty("ntpSubsystem",  org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName),
-                           new JProperty("url",           SSHURL),
-                           new JProperty("hostKey",       SSHHostKey),
+                           new JProperty("url",           NTSSSHURL),
+                           new JProperty("hostKey",       NTSSSHHostKey),
                            new JProperty("clients",       new JArray(SSHClients.Clients.Select(client => new JObject(
                                                               new JProperty("name",      client.Name),
                                                               new JProperty("enabled",   client.Enabled),
@@ -1497,13 +1531,14 @@ namespace cloud.charging.open.NTSServer
 
             => new (
                    new JProperty("enabled",       Settings.SSHEnabled),
-                   new JProperty("served",        NTSKEOverSSH),
+                   new JProperty("port",          Settings.SSHPort.ToUInt16()),
+                   new JProperty("served",        Host.IsServing && Settings.SSHEnabled),
                    new JProperty("subsystem",     NTSKE_SSH.SubsystemName),
                    new JProperty("ntp",           Settings.SSHNTP),
-                   new JProperty("ntpServed",     NTPOverSSH),
+                   new JProperty("ntpServed",     Host.IsServing && Settings.SSHNTP),
                    new JProperty("ntpSubsystem",  org.GraphDefined.Vanaheimr.Norn.NTP.NTPOverSSH.SubsystemName),
-                   new JProperty("url",           SSHURL),
-                   new JProperty("hostKey",       SSHHostKey),
+                   new JProperty("url",           NTSSSHURL),
+                   new JProperty("hostKey",       NTSSSHHostKey),
                    new JProperty("clients",       new JArray(Settings.SSHClients.Select(client => new JObject(
                        new JProperty("name",          client.Name),
                        new JProperty("enabled",       client.Enabled),

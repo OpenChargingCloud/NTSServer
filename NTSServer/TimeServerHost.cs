@@ -90,6 +90,11 @@ namespace cloud.charging.open.NTSServer
         public static readonly NodePort  NTPOverTLSPort  = new ("NTP over TLS");
 
         /// <summary>
+        /// The TCP port of NTS-KE (and NTP) over SSH, as a sentence says it.
+        /// </summary>
+        public static readonly NodePort  NTSSSHPort      = new ("NTS-KE over SSH");
+
+        /// <summary>
         /// The file the master keys of the cookies are kept in, beside the TLS identity.
         /// </summary>
         public const           String    MasterKeysFileName  = "masterKeys.json";
@@ -98,6 +103,7 @@ namespace cloud.charging.open.NTSServer
         private readonly DNSClient                dnsClient;
         private readonly EventLog                 log;
         private volatile NornNTSServer?           server;
+        private          NTSSSHServer?            sshServer;
         private          NTSServerMetrics         earlier       = new (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         private          CancellationTokenSource? retry;
 
@@ -161,6 +167,30 @@ namespace cloud.charging.open.NTSServer
         /// </summary>
         public Boolean             IsServing
             => server is not null;
+
+        /// <summary>
+        /// Whether the dedicated NTS-KE / NTP over SSH listener is currently
+        /// bound and accepting connections.
+        /// </summary>
+        public Boolean             IsServingNTSSSH
+            => sshServer?.IsListening == true;
+
+        /// <summary>
+        /// The dedicated NTS-KE / NTP over SSH host key ("ssh-ed25519 SHA256:..."),
+        /// or null when no SSH listener was attached.
+        /// </summary>
+        public String?             NTSSSHHostKey
+            => sshServer?.HostKey;
+
+        /// <summary>
+        /// Attach the dedicated time-service SSH listener managed alongside
+        /// Norn's NTP and NTS-KE listeners. Set once before <see cref="StartAsync"/>.
+        /// </summary>
+        public NTSSSHServer?       SSHServer
+        {
+            get => sshServer;
+            set => sshServer = value;
+        }
 
         /// <summary>
         /// When it was last made.
@@ -313,6 +343,12 @@ namespace cloud.charging.open.NTSServer
                 HandedOverSockets(ntpOverTLSPort, SocketType.Stream).Count == 0)
             {
                 Probe(address, SocketType.Stream, ProtocolType.Tcp, ntpOverTLSPort, NTPOverTLSPort);
+            }
+
+            if ((Settings.SSHEnabled || Settings.SSHNTP) &&
+                HandedOverSockets(Settings.SSHPort, SocketType.Stream).Count == 0)
+            {
+                Probe(address, SocketType.Stream, ProtocolType.Tcp, Settings.SSHPort, NTSSSHPort);
             }
 
         }
@@ -468,6 +504,114 @@ namespace cloud.charging.open.NTSServer
             }
 
         }
+
+        #endregion
+
+        #region ReconfigureSSHAsync(Updated) / RecheckNTSSSHSessions()
+
+        /// <summary>
+        /// Apply a change to <c>ntsServer.ssh</c> (enabled, ntp, port) to the
+        /// dedicated time-service SSH listener without disturbing UDP NTP or
+        /// NTS-KE over TLS. Rolls back and returns the reason when a newly
+        /// requested TCP port cannot be bound.
+        /// </summary>
+        public async Task<String?> ReconfigureSSHAsync(TimeServerSettings Updated)
+        {
+
+            await gate.WaitAsync();
+
+            try
+            {
+
+                var before       = this.Settings;
+                var wantsBefore  = before.SSHEnabled  || before.SSHNTP;
+                var wantsAfter   = Updated.SSHEnabled || Updated.SSHNTP;
+
+                this.Settings    = Updated;
+
+                if (sshServer is null)
+                    return null;
+
+                // Nothing is serving yet (upstream before sync): only verify the new port if wanted.
+                if (server is null)
+                {
+
+                    if (wantsAfter && (!wantsBefore || Updated.SSHPort != before.SSHPort))
+                    {
+                        try
+                        {
+                            if (HandedOverSockets(Updated.SSHPort, SocketType.Stream).Count == 0)
+                                Probe(ListenAddress(), SocketType.Stream, ProtocolType.Tcp, Updated.SSHPort, NTSSSHPort);
+                        }
+                        catch (PortUnavailableException unavailable)
+                        {
+                            this.Settings = before;
+                            return unavailable.Message;
+                        }
+                    }
+
+                    return null;
+
+                }
+
+                if (!wantsAfter)
+                {
+                    await sshServer.StopAsync();
+                    return null;
+                }
+
+                // Already listening on the same port: keep the socket open and recheck active sessions.
+                if (wantsBefore && sshServer.IsListening && Updated.SSHPort == before.SSHPort)
+                {
+                    sshServer.RecheckSessions();
+                    return null;
+                }
+
+                // Starting or moving to a different port: rebind with rollback on failure.
+                await sshServer.StopAsync();
+
+                try
+                {
+                    var handedOver = HandedOverSockets(Updated.SSHPort, SocketType.Stream).FirstOrDefault();
+                    await sshServer.StartAsync(Updated.Listen, Updated.SSHPort, Updated.Access.ToAccessList(), handedOver);
+                    return null;
+                }
+                catch (Exception e)
+                {
+
+                    this.Settings = before;
+
+                    if (wantsBefore)
+                    {
+                        try
+                        {
+                            var previousHandedOver = HandedOverSockets(before.SSHPort, SocketType.Stream).FirstOrDefault();
+                            await sshServer.StartAsync(before.Listen, before.SSHPort, before.Access.ToAccessList(), previousHandedOver);
+                        }
+                        catch
+                        { }
+                    }
+
+                    return e is SocketException socketProblem
+                               ? $"{socketProblem.Message} ({socketProblem.SocketErrorCode}) on TCP port {Updated.SSHPort}."
+                               : e.Message;
+
+                }
+
+            }
+            finally
+            {
+                gate.Release();
+            }
+
+        }
+
+        /// <summary>
+        /// Immediately re-check every open session on the dedicated time-service
+        /// SSH listener.
+        /// </summary>
+        public Int32 RecheckNTSSSHSessions()
+            => sshServer?.RecheckSessions() ?? 0;
 
         #endregion
 
@@ -826,7 +970,31 @@ namespace cloud.charging.open.NTSServer
 
             }
 
-            server        = made;
+            server = made;
+
+            Socket? ntsSSHSocket = null;
+
+            if (sshServer is not null && (Settings.SSHEnabled || Settings.SSHNTP))
+            {
+                try
+                {
+                    ntsSSHSocket = HandedOverSockets(Settings.SSHPort, SocketType.Stream).FirstOrDefault();
+                    await sshServer.StartAsync(Settings.Listen, Settings.SSHPort, Settings.Access.ToAccessList(), ntsSSHSocket);
+                }
+                catch (Exception e)
+                {
+
+                    server = null;
+                    made.OnSSHKeyExchange -= Remember;
+                    try { await made.ShutdownAsync(); } catch { }
+
+                    return e is SocketException socketProblem
+                               ? $"{socketProblem.Message} ({socketProblem.SocketErrorCode}) on TCP port {Settings.SSHPort} (NTS-KE over SSH)."
+                               : e.Message;
+
+                }
+            }
+
             ServingSince  = Clock.GetUtcNow();
             Generations++;
 
@@ -842,6 +1010,10 @@ namespace cloud.charging.open.NTSServer
                                  ? $", NTP over TLS on TCP port {ntpTLSPort}{(Settings.NTPOverTLS.ClientCertificates ? " (client certificates required)" : "")}"
                                  : "";
 
+            var sshNTSSaid = sshServer is not null && (Settings.SSHEnabled || Settings.SSHNTP)
+                                 ? $", {(Settings.SSHEnabled && Settings.SSHNTP ? "NTS-KE and NTP" : Settings.SSHEnabled ? "NTS-KE" : "NTP")} over SSH on TCP port {Settings.SSHPort} ({sshServer.HostKey})"
+                                 : "";
+
             var whereSaid = Settings.NTSKEOverTLS
                                 ? ntpSockets.Count > 0 && ntskeSockets.Count > 0
                                       ? "on the sockets systemd handed over"
@@ -852,7 +1024,7 @@ namespace cloud.charging.open.NTSServer
                                       ? "on the sockets systemd handed over"
                                       : $"on {TimeServerSettings.TextOf(Settings.Listen)}";
 
-            log.Notice($"{ntskeSaid}{ntpProtocols} on UDP port {Settings.NTPPort}{tlsNTPSaid}, {whereSaid}" +
+            log.Notice($"{ntskeSaid}{ntpProtocols} on UDP port {Settings.NTPPort}{tlsNTPSaid}{sshNTSSaid}, {whereSaid}" +
                        (AdvertisedNTP is not null ? $"; the key exchange names {AdvertisedNTP} as the NTP server" : "") +
                        $". The clock is described as {description}.",
                        "ntsserver");
@@ -895,6 +1067,18 @@ namespace cloud.charging.open.NTSServer
 
         private async Task ShutdownCurrent()
         {
+
+            if (sshServer is not null)
+            {
+                try
+                {
+                    await sshServer.StopAsync();
+                }
+                catch (Exception e)
+                {
+                    log.Warning($"The NTS-SSH server did not shut down cleanly: {e.Message}", "ntsserver", "ssh");
+                }
+            }
 
             if (server is not NornNTSServer current)
                 return;

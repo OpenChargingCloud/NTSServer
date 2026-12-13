@@ -54,7 +54,7 @@ function status(Upstream: boolean, Synchronized = true): Record<string, unknown>
         ntsKE:         { port: 4460, tls: { subject: 'CN=time.lan', names: [ 'time.lan', 'localhost' ], fingerprint: 'AB12CD34',
                                             notAfter: '2029-11-09T12:00:00Z', source: 'made here', selfSigned: true, pem } },
         ntp:           { port: 123, advertised: null },
-        ssh:           { enabled: true, served: true, subsystem: 'ntske/1@open.charging.cloud', url: 'ssh://192.168.1.2:22361',
+        ssh:           { enabled: true, served: true, port: 4462, subsystem: 'ntske/1@open.charging.cloud', url: 'ssh://0.0.0.0:4462',
                          hostKey: 'SHA256:host', clients: [ { name: 'cs001', enabled: true,  keys: 1, activity: cs001 },
                                                             { name: 'cs002', enabled: false, keys: 1, activity: none  } ],
                          accounts: [ { name: 'alice', activity: alice } ] },

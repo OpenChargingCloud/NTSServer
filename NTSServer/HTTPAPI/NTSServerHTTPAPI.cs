@@ -200,30 +200,54 @@ namespace cloud.charging.open.NTSServer
 
         #region (private) PutSSH(Request)
 
-        private Task<HTTPResponse> PutSSH(HTTPRequest Request)
+        private async Task<HTTPResponse> PutSSH(HTTPRequest Request)
         {
 
             if (!TryAuthorize(Request, Permission.Edit(NTSServerAccess.TimeServer), true, out var user, out var refused))
-                return Task.FromResult(refused);
+                return refused;
 
             if (!TryParseJSONObject(Request, out var json, out var badRequest))
-                return Task.FromResult(badRequest);
+                return badRequest;
 
             foreach (var property in json.Properties())
             {
-                if (property.Name is not ("enabled" or "ntp" or "clients"))
-                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, $"'{property.Name}' is not a known SSH setting."));
+                if (property.Name is not ("enabled" or "port" or "ntp" or "clients"))
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, $"'{property.Name}' is not a known SSH setting.");
+            }
+
+            if (json["port"] is JToken portToken && portToken.Type != JTokenType.Null)
+            {
+
+                if (portToken.Type != JTokenType.Integer)
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"port\" is a port from 1 to 65535.");
+
+                var rawPort = portToken.Value<Int64>();
+                if (rawPort is < 1 or > 65535)
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"port\" is a port from 1 to 65535.");
+
+                var newPort = org.GraphDefined.Vanaheimr.Hermod.IPPort.Parse((Int32) rawPort);
+
+                if (newPort != NTSServer.Settings.SSHPort)
+                {
+                    var (ok, portTaken, error) = await NTSServer.TrySetSSHPortAsync(newPort);
+                    if (!ok)
+                        return ErrorJSON(Request, portTaken ? HTTPStatusCode.Conflict : HTTPStatusCode.BadRequest, error ?? "Could not change the NTS-SSH port.");
+                }
+
             }
 
             if (json["enabled"] is JToken enabledToken && enabledToken.Type != JTokenType.Null)
             {
 
                 if (enabledToken.Type != JTokenType.Boolean)
-                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"enabled\" is true or false."));
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"enabled\" is true or false.");
 
-                if (enabledToken.Value<Boolean>() != NTSServer.Settings.SSHEnabled &&
-                    !NTSServer.TrySetSSHEnabled(enabledToken.Value<Boolean>(), out var notSaved))
-                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError, notSaved));
+                if (enabledToken.Value<Boolean>() != NTSServer.Settings.SSHEnabled)
+                {
+                    var (ok, notSaved) = await NTSServer.TrySetSSHEnabledAsync(enabledToken.Value<Boolean>());
+                    if (!ok)
+                        return ErrorJSON(Request, HTTPStatusCode.Conflict, notSaved ?? "Could not update NTS-KE over SSH.");
+                }
 
             }
 
@@ -231,11 +255,14 @@ namespace cloud.charging.open.NTSServer
             {
 
                 if (ntpToken.Type != JTokenType.Boolean)
-                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"ntp\" is true or false."));
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"ntp\" is true or false.");
 
-                if (ntpToken.Value<Boolean>() != NTSServer.Settings.SSHNTP &&
-                    !NTSServer.TrySetSSHNTP(ntpToken.Value<Boolean>(), out var notSaved))
-                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError, notSaved));
+                if (ntpToken.Value<Boolean>() != NTSServer.Settings.SSHNTP)
+                {
+                    var (ok, notSaved) = await NTSServer.TrySetSSHNTPAsync(ntpToken.Value<Boolean>());
+                    if (!ok)
+                        return ErrorJSON(Request, HTTPStatusCode.Conflict, notSaved ?? "Could not update NTP over SSH.");
+                }
 
             }
 
@@ -243,7 +270,7 @@ namespace cloud.charging.open.NTSServer
             {
 
                 if (clientsToken is not JArray clientsArray)
-                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"clients\" is a list of { \"name\", \"keys\", \"enabled\" }."));
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"clients\" is a list of { \"name\", \"keys\", \"enabled\" }.");
 
                 var clients = new List<NTSClientEntry>();
 
@@ -251,24 +278,24 @@ namespace cloud.charging.open.NTSServer
                 {
 
                     if (!TimeServerSettings.TryParseClient(clientToken, out var client, out var error))
-                        return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, error));
+                        return ErrorJSON(Request, HTTPStatusCode.BadRequest, error);
 
                     if (clients.Any(known => String.Equals(known.Name, client.Name, StringComparison.OrdinalIgnoreCase)))
-                        return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, $"The NTS client '{client.Name}' is listed twice."));
+                        return ErrorJSON(Request, HTTPStatusCode.BadRequest, $"The NTS client '{client.Name}' is listed twice.");
 
                     clients.Add(client);
 
                 }
 
                 if (!NTSServer.TrySetSSHClients(clients, out var notSaved))
-                    return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError, notSaved));
+                    return ErrorJSON(Request, HTTPStatusCode.InternalServerError, notSaved);
 
                 Log.Notice($"'{user.Id}' set the NTS clients that may make key exchanges over SSH: {(clients.Count == 0 ? "none" : String.Join(", ", clients.Select(client => client.Name)))}.",
                            "ntsserver", "ssh", "auth");
 
             }
 
-            return Task.FromResult(JSONResponse(Request, HTTPStatusCode.OK, NTSServer.SSHJSON()));
+            return JSONResponse(Request, HTTPStatusCode.OK, NTSServer.SSHJSON());
 
         }
 

@@ -134,9 +134,7 @@ namespace cloud.charging.open.NTSServer.CommandLine
                     return Task.FromResult<String[]>([ $"Not saved: {notSaved}" ]);
 
                 return Task.FromResult<String[]>([
-                           on ? node.SSHEnabled
-                                    ? "NTS-KE is served over SSH from now on."
-                                    : "NTS-KE over SSH is switched on - but the SSH server of this node is off, so nobody can reach it yet."
+                           on ? "NTS-KE is served over SSH from now on."
                               : "NTS-KE is no longer served over SSH."
                        ]);
 
@@ -158,9 +156,7 @@ namespace cloud.charging.open.NTSServer.CommandLine
                     return Task.FromResult<String[]>([ $"Not saved: {notSaved}" ]);
 
                 return Task.FromResult<String[]>([
-                           on ? node.SSHEnabled
-                                    ? "NTP is served over SSH from now on."
-                                    : "NTP over SSH is switched on - but the SSH server of this node is off, so nobody can reach it yet."
+                           on ? "NTP is served over SSH from now on."
                               : "NTP is no longer served over SSH."
                        ]);
 
@@ -293,8 +289,8 @@ namespace cloud.charging.open.NTSServer.CommandLine
             var node     = cli.NTSServer;
             var clients  = node.Settings.SSHClients;
             var lines    = new List<String> {
-                               $"NTS-KE over SSH is {(node.NTSKEOverSSH ? $"served at {node.SSHURL}, subsystem {NTSKE_SSH.SubsystemName}" : node.Settings.SSHEnabled ? "switched on, but the SSH server is off" : "switched off")}.",
-                               $"NTP over SSH is {(node.NTPOverSSH ? $"served at {node.SSHURL}, subsystem {NTPOverSSH.SubsystemName}" : node.Settings.SSHNTP ? "switched on, but the SSH server is off" : "switched off")}."
+                               $"NTS-KE over SSH is {(node.NTSKEOverSSH ? $"served at {node.NTSSSHURL}, subsystem {NTSKE_SSH.SubsystemName}, host key {node.NTSSSHHostKey ?? "not known yet"}" : "switched off")}.",
+                               $"NTP over SSH is {(node.NTPOverSSH ? $"served at {node.NTSSSHURL}, subsystem {NTPOverSSH.SubsystemName}" : "switched off")}."
                            };
 
             if (clients.Count == 0)

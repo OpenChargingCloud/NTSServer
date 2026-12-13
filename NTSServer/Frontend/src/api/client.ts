@@ -229,7 +229,7 @@ export interface TimeServerStatus {
     ntpOverTLS?:   { enabled: boolean; port: number | null; clientCertificates: boolean; idleTimeoutSeconds: number };
     rateLimit?:    boolean;
     access?:       { everyone: boolean; allow: string[]; deny: string[] };
-    ssh:           { enabled: boolean; served: boolean; subsystem: string;
+    ssh:           { enabled: boolean; served: boolean; port?: number; subsystem: string;
                      ntp?: boolean; ntpServed?: boolean; ntpSubsystem?: string;
                      url: string | null; hostKey: string | null;
                      clients: { name: string; enabled: boolean; keys: number; activity: SSHActivity }[];
@@ -276,8 +276,10 @@ export interface NTSClient {
 /** NTS-KE (and NTP) over SSH and the NTS clients: GET and PUT /ntsServer/ssh. */
 export interface KeyExchangeOverSSH {
     enabled:        boolean;
-    /** Whether NTS-KE over SSH is served now: switched on, and the node's SSH server runs. */
+    /** Whether NTS-KE over SSH is served now: switched on, and the time server is answering. */
     served:         boolean;
+    /** TCP port of the time server's dedicated SSH listener (default 4462). */
+    port?:          number;
     subsystem:      string;
     /** Whether NTP over SSH (subsystem "ntp@open.charging.cloud") is switched on. */
     ntp?:           boolean;
@@ -362,7 +364,7 @@ export interface TimeServerSettings {
     rateLimiter?:      RateLimiterSettings;
     access?:           AccessListSettings;
     ntpOverTLS?:       NTPOverTLSSettings;
-    ssh:               { enabled: boolean; ntp?: boolean; clients: NTSClientEntry[] };
+    ssh:               { enabled: boolean; port?: number; ntp?: boolean; clients: NTSClientEntry[] };
 }
 
 /**
@@ -399,6 +401,7 @@ export interface TimeServerSettingsChanged {
 /** What a change of NTS-KE / NTP over SSH sends: what it changes, and nothing else. */
 export interface SSHChange {
     enabled?:  boolean;
+    port?:     number;
     ntp?:      boolean;
     clients?:  NTSClientEntry[];
 }

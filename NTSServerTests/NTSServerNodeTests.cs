@@ -99,7 +99,8 @@ namespace cloud.charging.open.NTSServer.Tests
                                                   JObject?  Configuration  = null,
                                                   Action<NTSServerNode>? BeforeStart = null,
                                                   ServedClock? Clock       = null,
-                                                  Func<TimeServerSettings, TimeServerSettings>? CommandLine = null)
+                                                  Func<TimeServerSettings, TimeServerSettings>? CommandLine = null,
+                                                  SSHSettings? SSH         = null)
         {
 
             var directory = Path.Combine(Path.GetTempPath(), "NTSServerTests-" + Guid.NewGuid().ToString("N")[..12]);
@@ -110,7 +111,10 @@ namespace cloud.charging.open.NTSServer.Tests
                                 new JProperty("listen",     "127.0.0.1"),
                                 new JProperty("ntsKEPort",  TestPorts.Free().ToUInt16()),
                                 new JProperty("ntpPort",    UDPPorts.Free().ToUInt16()),
-                                new JProperty("hostname",   "localhost")
+                                new JProperty("hostname",   "localhost"),
+                                new JProperty("ssh",        new JObject(
+                                    new JProperty("port", TestPorts.Free().ToUInt16())
+                                ))
                             );
 
             if (Section is not null)
@@ -129,7 +133,7 @@ namespace cloud.charging.open.NTSServer.Tests
                            CertificatesPath:  Path.Combine(directory, "certificates"),
                            LogToConsole:      false,
                            BridgeDebugLog:    false,
-                           SSH:               new SSHSettings(Enabled: true, Port: TestPorts.Free()),
+                           SSH:               SSH ?? new SSHSettings(Enabled: true, Port: TestPorts.Free()),
                            Clock:             Clock,
                            CommandLine:       CommandLine
                        );
@@ -172,9 +176,35 @@ namespace cloud.charging.open.NTSServer.Tests
 
         #region (private static) ConnectOverSSH(Node, Username, Key)
 
+        /// <summary>
+        /// Connect to the time server's dedicated NTS-KE / NTP SSH listener.
+        /// </summary>
         private static Task<SSHClient> ConnectOverSSH(NTSServerNode  Node,
                                                       String         Username,
                                                       ISshHostKey    Key)
+
+            => SSHClient.Connect(
+                   "127.0.0.1",
+                   Node.NTSSSHPort,
+                   new SSHClientOptions {
+                       Username       = User_Id.Parse(Username),
+                       Credentials    = [ Key ],
+                       // Pinned: over SSH the host key is the whole of the server's authentication.
+                       VerifyHostKey  = blob => Node.NTSSSHHostKey is String hostKey &&
+                                                hostKey.EndsWith(SshFingerprint.Sha256(blob), StringComparison.Ordinal)
+                   }
+               ).AsTask();
+
+        #endregion
+
+        #region (private static) ConnectAdminSSH(Node, Username, Key)
+
+        /// <summary>
+        /// Connect to the WWCPNode admin SSH server (for CLI shell tests).
+        /// </summary>
+        private static Task<SSHClient> ConnectAdminSSH(NTSServerNode  Node,
+                                                       String         Username,
+                                                       ISshHostKey    Key)
 
             => SSHClient.Connect(
                    "127.0.0.1",
@@ -182,7 +212,6 @@ namespace cloud.charging.open.NTSServer.Tests
                    new SSHClientOptions {
                        Username       = User_Id.Parse(Username),
                        Credentials    = [ Key ],
-                       // Pinned: over SSH the host key is the whole of the server's authentication.
                        VerifyHostKey  = blob => Node.SSHHostKey is String hostKey &&
                                                 hostKey.EndsWith(SshFingerprint.Sha256(blob), StringComparison.Ordinal)
                    }
@@ -291,6 +320,7 @@ namespace cloud.charging.open.NTSServer.Tests
             // the client makes none.
             var configuration = JObject.Parse(File.ReadAllText(configFile));
             configuration[TimeServerSettings.SectionName]!["ntsKEPort"] = TestPorts.Free().ToUInt16();
+            ((JObject) configuration[TimeServerSettings.SectionName]!["ssh"]!)["port"] = TestPorts.Free().ToUInt16();
             File.WriteAllText(configFile, configuration.ToString());
 
             var again = new NTSServerNode(
@@ -532,13 +562,15 @@ namespace cloud.charging.open.NTSServer.Tests
 
             var node  = await Started(new JObject(new JProperty("ssh", new JObject(new JProperty("enabled", false)))));
 
-            Assert.That(node.NTSKEOverSSH, Is.False);
-            Assert.That(node.SSHSubsystems.Select(subsystem => subsystem.Name), Does.Not.Contain(NTSKE_SSH.SubsystemName));
+            Assert.That(node.NTSKEOverSSH,         Is.False);
+            Assert.That(node.Host.IsServingNTSSSH, Is.False);
+            Assert.That(node.NTSSSHURL,            Is.Null);
 
             Assert.That(node.TrySetSSHEnabled(true, out var error), Is.True, error);
 
-            Assert.That(node.NTSKEOverSSH, Is.True);
-            Assert.That(node.SSHSubsystems.Select(subsystem => subsystem.Name), Does.Contain(NTSKE_SSH.SubsystemName));
+            Assert.That(node.NTSKEOverSSH,         Is.True);
+            Assert.That(node.Host.IsServingNTSSSH, Is.True);
+            Assert.That(node.NTSSSHURL,            Does.StartWith("ssh://127.0.0.1:"));
 
         }
 
@@ -1181,7 +1213,8 @@ namespace cloud.charging.open.NTSServer.Tests
             Assert.That(node.Host.IsServing,  Is.False);
 
             // The key exchange over SSH has nobody to answer either.
-            Assert.That(node.NTSKEOverSSH,    Is.True);
+            Assert.That(node.NTSKEOverSSH,         Is.True);
+            Assert.That(node.Host.IsServingNTSSSH, Is.False);
 
         }
 

@@ -18,9 +18,9 @@ import { html, nothing, render, repeat, type TemplateResult } from '@node/view';
 
 /**
  * The NTS clients: the machines that may make key exchanges over SSH - the
- * subsystem ntske/1@open.charging.cloud of the node's SSH server - each under
- * its name, with one of its SSH keys, and confined to the key exchange: no
- * terminal, no command line, no SFTP.
+ * subsystem ntske/1@open.charging.cloud of the time server's dedicated SSH
+ * listener - each under its name, with one of its SSH keys, and confined to
+ * the key exchange: no terminal, no command line, no SFTP.
  *
  * Every change is sent at once and is in effect at once, the whole list with
  * it: a client switched off or removed can make no key exchange from then on,
@@ -99,19 +99,21 @@ export const ntsClientsPage: Page = {
                               ? html`<span class="chip ok" id="ssh-served">served</span> <code id="ssh-url">${SSH.url ?? ''}</code>`
                               : SSH.enabled
                                     ? html`<span class="chip warn" id="ssh-served">switched on, not served</span>
-                                           <span class="muted">The SSH server of this node is off - see the
-                                           <a href="${toURL('/configuration/ssh')}">SSH server</a> page.</span>`
+                                           <span class="muted">Waiting for the time server to answer - see the
+                                           <a href="${toURL('/ntsServer')}">Time server</a> page.</span>`
                                     : html`<span class="chip" id="ssh-served">off</span>`}
                     </p>
 
                     ${(SSH.served || ntpServed) && onlyHere ? html`
                         <div class="notice" id="ssh-only-here">
-                            The SSH server listens on this machine only, so no other machine can reach it: start with
-                            <code>--any</code> for NTS-KE and NTP over SSH in the local network.
+                            The time server listens on this machine only, so no other machine can reach NTS-KE or NTP over SSH:
+                            change the listen address on the <a href="${toURL('/ntsServer/settings')}">Time server settings</a> page
+                            or start with <code>--listen</code>.
                         </div>
                     ` : nothing}
 
                     <div class="kv-list">
+                        ${SSH.port !== undefined ? html`<div class="kv"><span class="k">TCP port</span> <span class="v"><code id="ssh-port">${SSH.port}</code></span></div>` : nothing}
                         <div class="kv"><span class="k">NTS-KE subsystem</span> <span class="v"><code>${SSH.subsystem}</code></span></div>
                         <div class="kv"><span class="k">NTP over SSH</span>
                             <span class="v">
