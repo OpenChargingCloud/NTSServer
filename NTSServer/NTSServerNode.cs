@@ -983,6 +983,8 @@ namespace cloud.charging.open.NTSServer
                     return (false, $"NTS-KE over SSH and NTS-KE over TLS cannot share the same TCP port ({updated.SSHPort}).");
                 if (updated.NTPOverTLS.Port is IPPort tlsPort && updated.SSHPort == tlsPort)
                     return (false, $"NTS-KE over SSH and NTP over TLS cannot share the same TCP port ({updated.SSHPort}).");
+                if (updated.TSA.Port is IPPort tsaPort && updated.SSHPort == tsaPort)
+                    return (false, $"NTS-KE over SSH and RFC 3161 TSA cannot share the same TCP port ({updated.SSHPort}).");
             }
 
             if (await Host.ReconfigureSSHAsync(updated) is String problem)
@@ -1031,6 +1033,8 @@ namespace cloud.charging.open.NTSServer
                     return (false, $"NTP over SSH and NTS-KE over TLS cannot share the same TCP port ({updated.SSHPort}).");
                 if (updated.NTPOverTLS.Port is IPPort tlsPort && updated.SSHPort == tlsPort)
                     return (false, $"NTP over SSH and NTP over TLS cannot share the same TCP port ({updated.SSHPort}).");
+                if (updated.TSA.Port is IPPort tsaPort && updated.SSHPort == tsaPort)
+                    return (false, $"NTP over SSH and RFC 3161 TSA cannot share the same TCP port ({updated.SSHPort}).");
             }
 
             if (await Host.ReconfigureSSHAsync(updated) is String problem)
@@ -1069,6 +1073,8 @@ namespace cloud.charging.open.NTSServer
                     return (false, false, $"NTS-KE over SSH and NTS-KE over TLS cannot share the same TCP port ({updated.SSHPort}).");
                 if (updated.NTPOverTLS.Port is IPPort tlsPort && updated.SSHPort == tlsPort)
                     return (false, false, $"NTS-KE over SSH and NTP over TLS cannot share the same TCP port ({updated.SSHPort}).");
+                if (updated.TSA.Port is IPPort tsaPort && updated.SSHPort == tsaPort)
+                    return (false, false, $"NTS-KE over SSH and RFC 3161 TSA cannot share the same TCP port ({updated.SSHPort}).");
             }
 
             if (await Host.ReconfigureSSHAsync(updated) is String problem)
@@ -1207,12 +1213,14 @@ namespace cloud.charging.open.NTSServer
             var rateLimiterChanged  = Changed.Any(key => key.StartsWith("rateLimiter.", StringComparison.Ordinal));
             var accessChanged       = Changed.Any(key => key.StartsWith("access.",      StringComparison.Ordinal));
             var ntpOverTLSChanged   = Changed.Any(key => key.StartsWith("ntpOverTLS.",  StringComparison.Ordinal));
+            var tsaChanged          = Changed.Any(key => key.StartsWith("tsa.",         StringComparison.Ordinal));
 
             #region What is listened on, and what the key exchange names
 
             var portsChanged = From.NTSKEPort        != To.NTSKEPort ||
                                From.NTPPort          != To.NTPPort   ||
-                               From.NTPOverTLS.Port  != To.NTPOverTLS.Port;
+                               From.NTPOverTLS.Port  != To.NTPOverTLS.Port ||
+                               From.TSA.Port         != To.TSA.Port;
 
             if (portsChanged                                                                      ||
                 From.NTSKEOverTLS    != To.NTSKEOverTLS                                           ||
@@ -1224,6 +1232,7 @@ namespace cloud.charging.open.NTSServer
                 (To.RateLimit && rateLimiterChanged)                                              ||
                 accessChanged                                                                     ||
                 ntpOverTLSChanged                                                                 ||
+                tsaChanged                                                                        ||
                 TimeServerHost.AdvertisedNTPOf(From)?.ToString() != TimeServerHost.AdvertisedNTPOf(To)?.ToString())
             {
 
@@ -1232,10 +1241,11 @@ namespace cloud.charging.open.NTSServer
 
                 if (portsChanged)
                     Notes.Add("Clients are to be told the port" +
-                              (new[] { From.NTSKEPort != To.NTSKEPort, From.NTPPort != To.NTPPort, From.NTPOverTLS.Port != To.NTPOverTLS.Port }.Count(x => x) > 1 ? "s" : "") + ": " +
+                              (new[] { From.NTSKEPort != To.NTSKEPort, From.NTPPort != To.NTPPort, From.NTPOverTLS.Port != To.NTPOverTLS.Port, From.TSA.Port != To.TSA.Port }.Count(x => x) > 1 ? "s" : "") + ": " +
                               (To.NTSKEOverTLS ? $"NTS-KE on TCP {To.NTSKEPort}, " : "") +
                               $"NTP on UDP {To.NTPPort}" +
-                              (To.NTPOverTLS.Port is IPPort tlsPort ? $", NTP over TLS on TCP {tlsPort}" : "") + ".");
+                              (To.NTPOverTLS.Port is IPPort tlsPort ? $", NTP over TLS on TCP {tlsPort}" : "") +
+                              (To.TSA.Port is IPPort tsaPort ? $", RFC 3161 TSA on {(To.TSA.TLS ? "HTTPS" : "HTTP")} TCP {tsaPort}{To.TSA.EffectivePath}" : "") + ".");
 
             }
 
@@ -1475,6 +1485,7 @@ namespace cloud.charging.open.NTSServer
                            new JProperty("clientCertificates",  Settings.NTPOverTLS.ClientCertificates),
                            new JProperty("idleTimeoutSeconds",  Settings.NTPOverTLS.EffectiveIdleTimeout.TotalSeconds)
                        )),
+                       new JProperty("tsa",           TSAStatusJSON()),
                        new JProperty("rateLimit",     Settings.RateLimit),
                        new JProperty("access",        new JObject(
                            new JProperty("everyone",  Settings.Access.IsEveryone),
@@ -1571,6 +1582,51 @@ namespace cloud.charging.open.NTSServer
                                                 new JProperty("name",      activity.Key),
                                                 new JProperty("activity",  activity.Value.ToJSON())
                                             )));
+
+        /// <summary>
+        /// The RFC 3161 Time Stamp Authority status for GET /api/v1/ntsServer.
+        /// </summary>
+        private JObject TSAStatusJSON()
+        {
+
+            var tsa      = Settings.TSA;
+            var listen   = TimeServerSettings.TextOf(Settings.Listen);
+            var urlHost  = listen.Contains(':') ? $"[{listen}]" : listen;
+            var url      = tsa.Port is IPPort port
+                               ? $"{(tsa.TLS ? "https" : "http")}://{urlHost}:{port.ToUInt16()}{tsa.EffectivePath}"
+                               : null;
+
+            JObject? certJson = null;
+            if (Host.TSAIdentity is TSASigningIdentity signing)
+            {
+                certJson = new JObject(
+                               new JProperty("subject",        signing.Subject),
+                               new JProperty("fingerprint",    signing.Fingerprint),
+                               new JProperty("notAfter",       signing.NotAfter.ToString("o")),
+                               new JProperty("source",         signing.Source),
+                               new JProperty("selfSigned",     signing.IsSelfSigned),
+                               new JProperty("intermediates",  signing.Chain.Count),
+                               new JProperty("pem",            signing.CertificatePEM)
+                           );
+            }
+
+            return new JObject(
+                       new JProperty("enabled",                 tsa.IsEnabled),
+                       new JProperty("served",                  Host.IsServingTSA),
+                       new JProperty("port",                    tsa.Port?.ToUInt16()),
+                       new JProperty("path",                    tsa.EffectivePath),
+                       new JProperty("tls",                     tsa.TLS),
+                       new JProperty("url",                     url),
+                       new JProperty("policy",                  tsa.EffectivePolicy),
+                       new JProperty("acceptedPolicies",        new JArray(tsa.EffectiveAcceptedPolicies)),
+                       new JProperty("acceptedHashAlgorithms",  new JArray(tsa.EffectiveAcceptedHashAlgorithms)),
+                       new JProperty("ordering",                tsa.Ordering),
+                       new JProperty("accuracyMs",              tsa.AccuracyMs),
+                       new JProperty("maxRequestBytes",         tsa.EffectiveMaxRequestBytes),
+                       new JProperty("certificate",             certJson)
+                   );
+
+        }
 
         /// <summary>
         /// The master keys the cookies are sealed with, oldest first: their ids

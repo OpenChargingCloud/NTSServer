@@ -140,6 +140,21 @@ namespace cloud.charging.open.NTSServer.CommandLine
             if (node.NTPOverSSH)
                 lines.Add($"NTP (SSH)       {node.NTSSSHURL}, subsystem {NTPOverSSH.SubsystemName}");
 
+            if (settings.TSA.Port is IPPort tsaPort)
+            {
+                var tsaScheme = settings.TSA.TLS ? "https" : "http";
+                lines.Add($"TSA (RFC 3161)  {tsaScheme}://{TimeServerSettings.TextOf(settings.Listen)}:{tsaPort}{settings.TSA.EffectivePath}" +
+                          $" (policy {settings.TSA.EffectivePolicy}" +
+                          (settings.TSA.Ordering ? ", ordering" : "") +
+                          (host.IsServingTSA ? "" : ", waiting for time") + ")");
+                if (host.TSAIdentity is TSASigningIdentity tsaIdentity)
+                {
+                    lines.Add($"                {tsaIdentity.Subject}, until {tsaIdentity.NotAfter:yyyy-MM-dd}" +
+                              (tsaIdentity.Chain.Count > 0 ? $" (+{tsaIdentity.Chain.Count} intermediate(s))" : ""));
+                    lines.Add($"                SHA-256 {tsaIdentity.Fingerprint}");
+                }
+            }
+
             if (!settings.Access.IsEveryone)
                 lines.Add($"access          allow {(settings.Access.Allow.Count == 0 ? "all" : String.Join(", ", settings.Access.Allow))}; " +
                           $"deny {(settings.Access.Deny.Count == 0 ? "none" : String.Join(", ", settings.Access.Deny))}");
@@ -158,7 +173,10 @@ namespace cloud.charging.open.NTSServer.CommandLine
             if (metrics.NTPPlainRequestsIgnored > 0)
                 extras.Add($"{metrics.NTPPlainRequestsIgnored} plain ignored");
 
-            var denied = metrics.NTPRequestsDenied + metrics.NTSKEConnectionsDenied + metrics.NTPOverTLSConnectionsDenied;
+            if (host.TSARequestsReceived > 0)
+                extras.Add($"{host.TSATokensGranted}/{host.TSARequestsReceived} TSA");
+
+            var denied = metrics.NTPRequestsDenied + metrics.NTSKEConnectionsDenied + metrics.NTPOverTLSConnectionsDenied + host.TSARequestsDenied;
 
             if (denied > 0)
                 extras.Add($"{denied} denied");

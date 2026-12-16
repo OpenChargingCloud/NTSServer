@@ -20,6 +20,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 
 using Newtonsoft.Json.Linq;
 
@@ -29,6 +30,8 @@ using org.GraphDefined.Vanaheimr.Hermod.DNS;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 using org.GraphDefined.Vanaheimr.Hermod.SSH;
 using org.GraphDefined.Vanaheimr.Norn.NTS;
+using org.GraphDefined.Vanaheimr.Urdr;
+using org.GraphDefined.Vanaheimr.Urdr.Asn1;
 
 using cloud.charging.open.protocols.WWCP.Node;
 using cloud.charging.open.protocols.WWCP.Node.Logging;
@@ -95,6 +98,11 @@ namespace cloud.charging.open.NTSServer
         public static readonly NodePort  NTSSSHPort      = new ("NTS-KE over SSH");
 
         /// <summary>
+        /// The TCP port of the co-located RFC 3161 Time Stamp Authority, as a sentence says it.
+        /// </summary>
+        public static readonly NodePort  TSAPort         = new ("Time Stamp Authority (RFC 3161)");
+
+        /// <summary>
         /// The file the master keys of the cookies are kept in, beside the TLS identity.
         /// </summary>
         public const           String    MasterKeysFileName  = "masterKeys.json";
@@ -102,10 +110,20 @@ namespace cloud.charging.open.NTSServer
         private readonly SemaphoreSlim            gate          = new (1, 1);
         private readonly DNSClient                dnsClient;
         private readonly EventLog                 log;
+        private readonly String?                  tsaDirectory;
         private volatile NornNTSServer?           server;
         private          NTSSSHServer?            sshServer;
+        private volatile TSAHTTPServer?           tsaServer;
+        private          TSASigningIdentity?      tsaIdentity;
+        private volatile X509Certificate2?        tsaTLSCertificate;
         private          NTSServerMetrics         earlier       = new (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         private          CancellationTokenSource? retry;
+        private          Int64                    tsaRequestsReceived;
+        private          Int64                    tsaTokensGranted;
+        private          Int64                    tsaRequestsRejected;
+        private          Int64                    tsaTimeNotAvailable;
+        private          Int64                    tsaRequestsDenied;
+        private          Int64                    tsaErrors;
 
         private readonly ConcurrentDictionary<String, NTSClientActivity>  sshActivity  = new (StringComparer.Ordinal);
 
@@ -174,6 +192,27 @@ namespace cloud.charging.open.NTSServer
         /// </summary>
         public Boolean             IsServingNTSSSH
             => sshServer?.IsListening == true;
+
+        /// <summary>
+        /// Whether the co-located RFC 3161 Time Stamp Authority HTTP/HTTPS
+        /// endpoint is currently listening and answering.
+        /// </summary>
+        public Boolean             IsServingTSA
+            => tsaServer is not null;
+
+        /// <summary>
+        /// The signing identity the co-located RFC 3161 TSA signs tokens with,
+        /// or null when TSA has not been enabled yet.
+        /// </summary>
+        public TSASigningIdentity? TSAIdentity
+            => tsaIdentity;
+
+        public Int64               TSARequestsReceived => Interlocked.Read(ref tsaRequestsReceived);
+        public Int64               TSATokensGranted    => Interlocked.Read(ref tsaTokensGranted);
+        public Int64               TSARequestsRejected => Interlocked.Read(ref tsaRequestsRejected);
+        public Int64               TSATimeNotAvailable => Interlocked.Read(ref tsaTimeNotAvailable);
+        public Int64               TSARequestsDenied   => Interlocked.Read(ref tsaRequestsDenied);
+        public Int64               TSAErrors           => Interlocked.Read(ref tsaErrors);
 
         /// <summary>
         /// The dedicated NTS-KE / NTP over SSH host key ("ssh-ed25519 SHA256:..."),
@@ -261,7 +300,8 @@ namespace cloud.charging.open.NTSServer
                               EventLog                                                     Log,
                               String?                                                      MasterKeysFile              = null,
                               String?                                                      SigningKeysFile             = null,
-                              RemoteTLSClientCertificateValidationHandler<NornNTSServer>?  ClientCertificateValidator  = null)
+                              RemoteTLSClientCertificateValidationHandler<NornNTSServer>?  ClientCertificateValidator  = null,
+                              String?                                                      TSADirectory                = null)
         {
 
             this.Settings                    = Settings;
@@ -269,10 +309,14 @@ namespace cloud.charging.open.NTSServer
             this.Identity                    = Identity;
             this.dnsClient                   = DNSClient;
             this.log                         = Log;
+            this.tsaDirectory                = TSADirectory ?? (MasterKeysFile is not null ? Path.GetDirectoryName(MasterKeysFile) : null);
             this.AdvertisedNTP               = AdvertisedNTPOf(Settings);
             this.MasterKeysFile              = MasterKeysFile;
             this.SigningKeys                 = SigningKeys.Load(SigningKeysFile, Clock, complaint => Log.Error(complaint, "ntsserver", "keys"));
             this.ClientCertificateValidator  = ClientCertificateValidator;
+
+            if (Settings.TSA.IsEnabled)
+                EnsureTSAIdentity();
 
         }
 
@@ -349,6 +393,12 @@ namespace cloud.charging.open.NTSServer
                 HandedOverSockets(Settings.SSHPort, SocketType.Stream).Count == 0)
             {
                 Probe(address, SocketType.Stream, ProtocolType.Tcp, Settings.SSHPort, NTSSSHPort);
+            }
+
+            if (Settings.TSA.Port is IPPort tsaPort &&
+                HandedOverSockets(tsaPort, SocketType.Stream).Count == 0)
+            {
+                Probe(address, SocketType.Stream, ProtocolType.Tcp, tsaPort, TSAPort);
             }
 
         }
@@ -641,6 +691,20 @@ namespace cloud.charging.open.NTSServer
                                          Identity.Chain);
 
                 this.Identity = Identity;
+
+                if (Settings.TSA.TLS && tsaServer is not null)
+                {
+                    try
+                    {
+                        var previous = tsaTLSCertificate;
+                        tsaTLSCertificate = Identity.ToX509Certificate2();
+                        previous?.Dispose();
+                    }
+                    catch (Exception e)
+                    {
+                        log.Warning($"The TLS identity of the TSA endpoint could not be refreshed: {e.Message}", "ntsserver", "tsa", "tls");
+                    }
+                }
 
             }
             finally
@@ -995,6 +1059,75 @@ namespace cloud.charging.open.NTSServer
                 }
             }
 
+            if (Settings.TSA.Port is IPPort tsaPort)
+            {
+                try
+                {
+
+                    var signingIdentity = EnsureTSAIdentity();
+                    var accessList      = Settings.Access.ToAccessList();
+
+                    if (Settings.TSA.TLS && tsaTLSCertificate is null)
+                        tsaTLSCertificate = Identity.ToX509Certificate2();
+
+                    var authority = new TimeStampAuthority(
+                                        cert:                       signingIdentity.Info,
+                                        key:                        signingIdentity.PrivateKey,
+                                        policyOid:                  Settings.TSA.EffectivePolicy,
+                                        acceptedPolicyOids:         Settings.TSA.EffectiveAcceptedPolicies,
+                                        ordering:                   Settings.TSA.Ordering,
+                                        timeProvider:               Clock,
+                                        isTimeAvailable:            () => server is not null && Description is not null,
+                                        accuracyProvider:           ComputeTSAAccuracy,
+                                        acceptedHashAlgorithmOids:  Settings.TSA.AcceptedHashAlgorithmOids(),
+                                        certificateChain:           signingIdentity.Chain
+                                    );
+
+                    var madeTSA = new TSAHTTPServer(
+                                      Authority:                  authority,
+                                      IPAddress:                  Settings.Listen,
+                                      TCPPort:                    tsaPort,
+                                      Path:                       HTTPPath.Parse(Settings.TSA.EffectivePath),
+                                      ServerCertificateSelector:  Settings.TSA.TLS
+                                                                      ? (_, _) => tsaTLSCertificate!
+                                                                      : null,
+                                      MaxRequestBytes:            Settings.TSA.EffectiveMaxRequestBytes,
+                                      DNSClient:                  dnsClient,
+                                      AutoStart:                  false,
+                                      AccessCheck:                accessList.IsEveryone
+                                                                      ? null
+                                                                      : request => accessList.Allows(request.RemoteSocket.IPAddress.ToDotNet()),
+                                      OnAccessDenied:             _ => Interlocked.Increment(ref tsaRequestsDenied),
+                                      OnProcessed:                RecordTSAResponse,
+                                      OnError:                    ex => {
+                                                                      Interlocked.Increment(ref tsaErrors);
+                                                                      log.Warning($"RFC 3161 TSA request failed: {ex.Message}", "ntsserver", "tsa");
+                                                                  }
+                                  );
+
+                    await madeTSA.Start();
+                    tsaServer = madeTSA;
+
+                }
+                catch (Exception e)
+                {
+
+                    if (sshServer is not null)
+                    {
+                        try { await sshServer.StopAsync(); } catch { }
+                    }
+
+                    server = null;
+                    made.OnSSHKeyExchange -= Remember;
+                    try { await made.ShutdownAsync(); } catch { }
+
+                    return e is SocketException socketProblem
+                               ? $"{socketProblem.Message} ({socketProblem.SocketErrorCode}) on TCP port {tsaPort} (Time Stamp Authority)."
+                               : e.Message;
+
+                }
+            }
+
             ServingSince  = Clock.GetUtcNow();
             Generations++;
 
@@ -1014,6 +1147,10 @@ namespace cloud.charging.open.NTSServer
                                  ? $", {(Settings.SSHEnabled && Settings.SSHNTP ? "NTS-KE and NTP" : Settings.SSHEnabled ? "NTS-KE" : "NTP")} over SSH on TCP port {Settings.SSHPort} ({sshServer.HostKey})"
                                  : "";
 
+            var tsaSaid    = Settings.TSA.Port is IPPort startedTSAPort
+                                 ? $", RFC 3161 TSA on {(Settings.TSA.TLS ? "https" : "http")}://{TimeServerSettings.TextOf(Settings.Listen)}:{startedTSAPort}{Settings.TSA.EffectivePath} ({tsaIdentity?.Subject}, SHA-256 {tsaIdentity?.Fingerprint})"
+                                 : "";
+
             var whereSaid = Settings.NTSKEOverTLS
                                 ? ntpSockets.Count > 0 && ntskeSockets.Count > 0
                                       ? "on the sockets systemd handed over"
@@ -1024,7 +1161,7 @@ namespace cloud.charging.open.NTSServer
                                       ? "on the sockets systemd handed over"
                                       : $"on {TimeServerSettings.TextOf(Settings.Listen)}";
 
-            log.Notice($"{ntskeSaid}{ntpProtocols} on UDP port {Settings.NTPPort}{tlsNTPSaid}{sshNTSSaid}, {whereSaid}" +
+            log.Notice($"{ntskeSaid}{ntpProtocols} on UDP port {Settings.NTPPort}{tlsNTPSaid}{sshNTSSaid}{tsaSaid}, {whereSaid}" +
                        (AdvertisedNTP is not null ? $"; the key exchange names {AdvertisedNTP} as the NTP server" : "") +
                        $". The clock is described as {description}.",
                        "ntsserver");
@@ -1067,6 +1204,19 @@ namespace cloud.charging.open.NTSServer
 
         private async Task ShutdownCurrent()
         {
+
+            if (tsaServer is TSAHTTPServer currentTSA)
+            {
+                tsaServer = null;
+                try
+                {
+                    await currentTSA.DisposeAsync();
+                }
+                catch (Exception e)
+                {
+                    log.Warning($"The RFC 3161 TSA server did not shut down cleanly: {e.Message}", "ntsserver", "tsa");
+                }
+            }
 
             if (sshServer is not null)
             {
@@ -1193,9 +1343,74 @@ namespace cloud.charging.open.NTSServer
                        new JProperty("ntpOverSSHChannelsOpened",         metrics.NTPOverSSHChannelsOpened),
                        new JProperty("ntpOverSSHChannelsRejected",       metrics.NTPOverSSHChannelsRejected),
                        new JProperty("ntpOverSSHRequestsReceived",       metrics.NTPOverSSHRequestsReceived),
-                       new JProperty("ntpOverSSHProtocolErrors",         metrics.NTPOverSSHProtocolErrors)
+                       new JProperty("ntpOverSSHProtocolErrors",         metrics.NTPOverSSHProtocolErrors),
+                       new JProperty("tsaRequestsReceived",              TSARequestsReceived),
+                       new JProperty("tsaTokensGranted",                 TSATokensGranted),
+                       new JProperty("tsaRequestsRejected",              TSARequestsRejected),
+                       new JProperty("tsaTimeNotAvailable",              TSATimeNotAvailable),
+                       new JProperty("tsaRequestsDenied",                TSARequestsDenied),
+                       new JProperty("tsaErrors",                        TSAErrors)
                    );
 
+        }
+
+        #endregion
+
+        #region (private) TSA helpers
+
+        private TSASigningIdentity EnsureTSAIdentity()
+            => tsaIdentity ??= TSASigningIdentity.LoadOrCreate(
+                                   tsaDirectory,
+                                   Settings.Hostname,
+                                   Clock,
+                                   warning => log.Warning(warning, "ntsserver", "tsa"));
+
+        private Accuracy ComputeTSAAccuracy()
+        {
+            if (Settings.TSA.AccuracyMs is Int32 configuredMs)
+                return AccuracyFromMilliseconds(configuredMs);
+
+            if (Description is ClockDescription desc)
+            {
+                var dispersionMs = desc.RootDispersion?.TotalMilliseconds ?? 0;
+                var totalMs      = Math.Ceiling(dispersionMs + desc.RootDelay.TotalMilliseconds / 2.0);
+                if (totalMs >= 1 && totalMs <= TSASettings.MaxAccuracyMs)
+                    return AccuracyFromMilliseconds((Int32) totalMs);
+            }
+
+            return new Accuracy(Seconds: 1);
+        }
+
+        private static Accuracy AccuracyFromMilliseconds(Int32 TotalMilliseconds)
+        {
+            var seconds = TotalMilliseconds / 1000;
+            var millis  = TotalMilliseconds % 1000;
+            return new Accuracy(
+                Seconds:      seconds > 0 ? seconds : null,
+                Milliseconds: millis  > 0 ? millis  : null);
+        }
+
+        private void RecordTSAResponse(Byte[] RequestDer, Byte[] ReplyDer)
+        {
+            Interlocked.Increment(ref tsaRequestsReceived);
+            try
+            {
+                var response = TimeStampResponse.Decode(ReplyDer);
+                if (response.Status.Status is PKI_Status.Granted or PKI_Status.GrantedWithMods)
+                {
+                    Interlocked.Increment(ref tsaTokensGranted);
+                }
+                else
+                {
+                    Interlocked.Increment(ref tsaRequestsRejected);
+                    if ((response.Status.FailureInfo & PKI_FailureInfo.TimeNotAvailable) != 0)
+                        Interlocked.Increment(ref tsaTimeNotAvailable);
+                }
+            }
+            catch
+            {
+                Interlocked.Increment(ref tsaErrors);
+            }
         }
 
         #endregion
@@ -1212,8 +1427,15 @@ namespace cloud.charging.open.NTSServer
         /// make every stop after the first throw instead of doing nothing.
         /// </remarks>
         public async ValueTask DisposeAsync()
+        {
+            await StopAsync();
 
-            => await StopAsync();
+            tsaIdentity?.Dispose();
+            tsaIdentity = null;
+
+            tsaTLSCertificate?.Dispose();
+            tsaTLSCertificate = null;
+        }
 
         #endregion
 

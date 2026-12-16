@@ -180,6 +180,17 @@ namespace cloud.charging.open.NTSServer.Tests
         [TestCase("""{ "ssh": { "port": 0 } }""",                                         "a port")]
         [TestCase("""{ "ssh": { "port": 4460 } }""",                                      "cannot share the same TCP port")]
         [TestCase("""{ "ntpOverTLS": { "port": 4462 } }""",                               "cannot share the same TCP port")]
+        [TestCase("""{ "tsa": { "unknownKey": true } }""",                                "nobody knows")]
+        [TestCase("""{ "tsa": { "port": "4464" } }""",                                    "a port")]
+        [TestCase("""{ "tsa": { "port": 4460 } }""",                                      "cannot share the same TCP port")]
+        [TestCase("""{ "tsa": { "port": 4462 } }""",                                      "cannot share the same TCP port")]
+        [TestCase("""{ "tsa": { "path": "tsa" } }""",                                     "must start with '/'")]
+        [TestCase("""{ "tsa": { "policy": "not-an-oid" } }""",                            "no valid OID")]
+        [TestCase("""{ "tsa": { "acceptedPolicies": [ "bad" ] } }""",                     "invalid OID")]
+        [TestCase("""{ "tsa": { "acceptedHashAlgorithms": [] } }""",                      "at least one hash algorithm")]
+        [TestCase("""{ "tsa": { "acceptedHashAlgorithms": [ "SHA1" ] } }""",              "not supported")]
+        [TestCase("""{ "tsa": { "accuracyMs": 0 } }""",                                   "accuracyMs")]
+        [TestCase("""{ "tsa": { "maxRequestBytes": 100 } }""",                            "maxRequestBytes")]
         [TestCase("""{ "ssh": { "clients": [ { "name": ".x", "keys": [] } ] } }""",       "can not name")]
         [TestCase("""{ "ssh": { "clients": [ { "name": "cs001", "keys": [ "no key at all" ] } ] } }""", "authorized_keys")]
         public void WhatCannotBeFollowedIsRefused(String JSON, String Says)
@@ -238,6 +249,46 @@ namespace cloud.charging.open.NTSServer.Tests
 
             Assert.That(TimeServerSettings.TryParse(json, out _, out var error), Is.False);
             Assert.That(error, Does.Contain("twice"));
+
+        }
+
+        [Test]
+        public void TSASettingsRoundTripAndValidateCleanly()
+        {
+
+            var json = JObject.Parse("""
+                {
+                  "tsa": {
+                    "port":                   14464,
+                    "path":                   "/rfc3161",
+                    "tls":                    true,
+                    "policy":                 "1.3.6.1.4.1.99999.2.1",
+                    "acceptedPolicies":       [ "1.3.6.1.4.1.99999.2.2" ],
+                    "acceptedHashAlgorithms": [ "sha256", "SHA-512" ],
+                    "ordering":               true,
+                    "accuracyMs":             500,
+                    "maxRequestBytes":        8192
+                  }
+                }
+                """);
+
+            Assert.That(TimeServerSettings.TryParse(json, out var settings, out var error), Is.True, error);
+            Assert.Multiple(() => {
+                Assert.That(settings!.TSA.IsEnabled,                       Is.True);
+                Assert.That(settings.TSA.Port?.ToUInt16(),                 Is.EqualTo(14464));
+                Assert.That(settings.TSA.EffectivePath,                    Is.EqualTo("/rfc3161"));
+                Assert.That(settings.TSA.TLS,                              Is.True);
+                Assert.That(settings.TSA.EffectivePolicy,                  Is.EqualTo("1.3.6.1.4.1.99999.2.1"));
+                Assert.That(settings.TSA.EffectiveAcceptedPolicies,        Is.EqualTo(new[] { "1.3.6.1.4.1.99999.2.2" }));
+                Assert.That(settings.TSA.EffectiveAcceptedHashAlgorithms,  Is.EqualTo(new[] { "SHA256", "SHA512" }));
+                Assert.That(settings.TSA.Ordering,                         Is.True);
+                Assert.That(settings.TSA.AccuracyMs,                       Is.EqualTo(500));
+                Assert.That(settings.TSA.EffectiveMaxRequestBytes,         Is.EqualTo(8192));
+            });
+
+            var roundTripped = settings!.ToJSON();
+            Assert.That(TimeServerSettings.TryParse(roundTripped, out var again, out var againError), Is.True, againError);
+            Assert.That(TimeServerSettings.Differences(settings, again!), Is.Empty);
 
         }
 

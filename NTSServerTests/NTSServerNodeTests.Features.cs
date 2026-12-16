@@ -41,6 +41,9 @@ using org.GraphDefined.Vanaheimr.Hermod.DNS;
 using org.GraphDefined.Vanaheimr.Hermod.SSH;
 using org.GraphDefined.Vanaheimr.Norn.NTPv5;
 using org.GraphDefined.Vanaheimr.Norn.NTPOverTLS;
+using org.GraphDefined.Vanaheimr.Urdr;
+using org.GraphDefined.Vanaheimr.Urdr.Asn1;
+using UrdrAlgorithmIdentifier = org.GraphDefined.Vanaheimr.Urdr.AlgorithmIdentifier;
 using org.GraphDefined.Vanaheimr.Norn.NTS;
 
 using cloud.charging.open.protocols.WWCP.Node;
@@ -511,7 +514,7 @@ namespace cloud.charging.open.NTSServer.Tests
                            ))
                        ));
 
-            Assert.That(node.Host.MetricsJSON().Properties().Count(), Is.EqualTo(32));
+            Assert.That(node.Host.MetricsJSON().Properties().Count(), Is.EqualTo(38));
 
             // 127.0.0.1 is denied by 127.0.0.0/8 -> dropped and counted in NTPRequestsDenied.
             using (var udp = new UdpClient())
@@ -820,6 +823,105 @@ namespace cloud.charging.open.NTSServer.Tests
                                                 new StringContent($$"""{ "port": {{occupiedPort}} }""", Encoding.UTF8, "application/json"));
             Assert.That((Int32) conflict.StatusCode, Is.EqualTo(409));
             Assert.That(node.NTSSSHPort,             Is.EqualTo(newPort));
+
+        }
+
+        #endregion
+
+        #region CoLocatedTSA_ServesRFC3161OverHTTPAndHTTPSAndRespectsAccessList()
+
+        [Test]
+        [CancelAfter(30000)]
+        public async Task CoLocatedTSA_ServesRFC3161OverHTTPAndHTTPSAndRespectsAccessList(CancellationToken CancellationToken)
+        {
+
+            var tsaPort = TestPorts.Free();
+
+            var node    = await Started(
+                              new JObject(
+                                  new JProperty("tsa", new JObject(
+                                      new JProperty("port",             tsaPort.ToUInt16()),
+                                      new JProperty("path",             "/tsa"),
+                                      new JProperty("ordering",         true),
+                                      new JProperty("policy",           "1.3.6.1.4.1.99999.7.1"),
+                                      new JProperty("acceptedPolicies", new JArray("1.3.6.1.4.1.99999.7.2"))
+                                  ))
+                              )
+                          );
+
+            Assert.Multiple(() => {
+                Assert.That(node.Host.IsServingTSA,     Is.True);
+                Assert.That(node.Host.TSAIdentity,      Is.Not.Null);
+                Assert.That(node.StatusJSON()["tsa"]?["served"]?.Value<Boolean>(), Is.True);
+                Assert.That(node.StatusJSON()["tsa"]?["certificate"]?["pem"]?.Value<String>(), Does.Contain("BEGIN CERTIFICATE"));
+                Assert.That(node.ConfigurationJSON()["ntsServer"]?["settings"]?["tsa"]?["port"]?.Value<Int32>(), Is.EqualTo(tsaPort.ToInt32()));
+            });
+
+            // 1. Query over HTTP with SHA-256 and SHA-384, verifying against the node's TSA signing cert.
+            using (var client = new TSAClient(
+                                    $"http://127.0.0.1:{tsaPort}/tsa",
+                                    node.Host.TSAIdentity!.Certificate,
+                                    DNSClient: null))
+            {
+                var payload = "nts-server-tsa-test"u8.ToArray();
+                var r1 = await client.GetTimestamp(payload, UrdrAlgorithmIdentifier.Sha256, CancellationToken: CancellationToken);
+                var r2 = await client.GetTimestamp(payload, UrdrAlgorithmIdentifier.Sha384, Policy: "1.3.6.1.4.1.99999.7.2", CancellationToken: CancellationToken);
+
+                Assert.Multiple(() => {
+                    Assert.That(r1.TstInfo.Policy,    Is.EqualTo("1.3.6.1.4.1.99999.7.1"));
+                    Assert.That(r2.TstInfo.Policy,    Is.EqualTo("1.3.6.1.4.1.99999.7.2"));
+                    Assert.That(r1.TstInfo.Ordering,  Is.True);
+                    Assert.That(r2.TstInfo.GenTime,   Is.GreaterThan(r1.TstInfo.GenTime));
+                    Assert.That(node.Host.TSATokensGranted, Is.EqualTo(2));
+                });
+            }
+
+            // 2. Access list denies 127.0.0.0/8 on the TSA endpoint as well.
+            var denied = await node.ChangeSettingsAsync(
+                             new JObject(new JProperty("access", new JObject(new JProperty("deny", new JArray("127.0.0.0/8"))))),
+                             "tester"
+                         );
+            Assert.That(denied.IsDone, Is.True, denied.Refused ?? denied.NotApplied ?? denied.NotSaved);
+
+            using (var client = new TSAClient(
+                                    $"http://127.0.0.1:{tsaPort}/tsa",
+                                    node.Host.TSAIdentity!.Certificate,
+                                    DNSClient: null))
+            {
+                await Assert.ThatAsync(
+                    async () => await client.GetTimestamp([1, 2, 3], CancellationToken: CancellationToken),
+                    Throws.InstanceOf<HttpRequestException>());
+                Assert.That(node.Host.TSARequestsDenied, Is.GreaterThanOrEqualTo(1));
+            }
+
+            // 3. Re-allow access and switch TSA to HTTPS (TLS) live.
+            var tlsEnabled = await node.ChangeSettingsAsync(
+                                 new JObject(
+                                     new JProperty("access", JValue.CreateNull()),
+                                     new JProperty("tsa",    new JObject(new JProperty("tls", true)))
+                                 ),
+                                 "tester"
+                             );
+            Assert.That(tlsEnabled.IsDone, Is.True, tlsEnabled.Refused ?? tlsEnabled.NotApplied ?? tlsEnabled.NotSaved);
+
+            using (var httpsClient = new TSAClient(
+                                         $"https://localhost:{tsaPort}/tsa",
+                                         node.Host.TSAIdentity!.Certificate,
+                                         DNSClient:                  null,
+                                         RemoteCertificateValidator: (_, _, _, _, _) => TLSValidationResult.Success()))
+            {
+                var r3 = await httpsClient.GetTimestamp("https-tsa"u8.ToArray(), UrdrAlgorithmIdentifier.Sha512, CancellationToken: CancellationToken);
+                Assert.That(r3.TstInfo.MessageImprint.HashAlgorithm.Algorithm, Is.EqualTo(OIDMap.Sha512));
+                Assert.That(node.Host.TSATokensGranted, Is.EqualTo(3));
+            }
+
+            // 4. Turning TSA off via port=null stops the TSA listener cleanly.
+            var turnedOff = await node.ChangeSettingsAsync(
+                                new JObject(new JProperty("tsa", new JObject(new JProperty("port", JValue.CreateNull())))),
+                                "tester"
+                            );
+            Assert.That(turnedOff.IsDone, Is.True, turnedOff.Refused ?? turnedOff.NotApplied ?? turnedOff.NotSaved);
+            Assert.That(node.Host.IsServingTSA, Is.False);
 
         }
 

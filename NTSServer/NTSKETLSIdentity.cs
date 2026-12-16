@@ -111,6 +111,27 @@ namespace cloud.charging.open.NTSServer
             }
         }
 
+        /// <summary>
+        /// Export this TLS server identity (leaf certificate + private key) as a
+        /// .NET <see cref="X509Certificate2"/> suitable for Hermod's TLS HTTP server
+        /// (used when <c>ntsServer.tsa.tls</c> is switched on).
+        /// </summary>
+        public X509Certificate2 ToX509Certificate2()
+        {
+
+            var certPem = PemEncoding.WriteString("CERTIFICATE", Certificate.GetEncoded());
+            var keyDer  = PrivateKeyInfoFactory.CreatePrivateKeyInfo(PrivateKey).GetDerEncoded();
+            var keyPem  = PemEncoding.WriteString("PRIVATE KEY", keyDer);
+
+            using var ephemeral = X509Certificate2.CreateFromPem(certPem, keyPem);
+
+            // Round-trip through PKCS#12 so Schannel on Windows can use the private key
+            // inside SslStream without "No credentials are available in the security package".
+            var pfx = ephemeral.Export(X509ContentType.Pkcs12);
+            return X509CertificateLoader.LoadPkcs12(pfx, password: null, X509KeyStorageFlags.Exportable);
+
+        }
+
         #endregion
 
         #region SameChainAs(Other)

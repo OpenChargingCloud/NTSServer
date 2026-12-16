@@ -27,6 +27,8 @@ using Newtonsoft.Json.Linq;
 using org.GraphDefined.Vanaheimr.Hermod;
 using org.GraphDefined.Vanaheimr.Norn.NTPv5;
 using org.GraphDefined.Vanaheimr.Norn.NTS;
+using org.GraphDefined.Vanaheimr.Urdr;
+using org.GraphDefined.Vanaheimr.Urdr.Asn1;
 
 using cloud.charging.open.protocols.WWCP.Node.Configuration;
 
@@ -291,6 +293,71 @@ namespace cloud.charging.open.NTSServer
 
 
     /// <summary>
+    /// Optional RFC 3161 Time Stamp Authority (Urdr) hosted on this NTS server,
+    /// drawing its time from <see cref="ServedClock"/> and failing closed while
+    /// the clock is not synchronized.
+    /// </summary>
+    /// <param name="Port">The TCP port the TSA HTTP/HTTPS endpoint listens on, or null where TSA is off.</param>
+    /// <param name="Path">The HTTP path of the TSA endpoint (default: "/tsa").</param>
+    /// <param name="TLS">Whether to serve the TSA endpoint over HTTPS using the server's TLS identity (default: false).</param>
+    /// <param name="Policy">The default TSA policy OID issued when a request names none.</param>
+    /// <param name="AcceptedPolicies">Additional TSA policy OIDs accepted alongside <paramref name="Policy"/>.</param>
+    /// <param name="AcceptedHashAlgorithms">MessageImprint hash algorithms accepted ("SHA256", "SHA384", "SHA512").</param>
+    /// <param name="Ordering">Whether to set RFC 3161 ordering=true and guarantee strictly monotonic genTime values.</param>
+    /// <param name="AccuracyMs">Explicit accuracy in milliseconds, or null to derive it from the clock's dispersion.</param>
+    /// <param name="MaxRequestBytes">Maximum permitted DER TimeStampReq body size in bytes (default: 16384).</param>
+    public sealed record TSASettings(IPPort?                Port                    = null,
+                                     String                 Path                    = TSASettings.DefaultPath,
+                                     Boolean                TLS                     = false,
+                                     String                 Policy                  = OIDMap.DefaultTsaPolicy,
+                                     IReadOnlyList<String>? AcceptedPolicies        = null,
+                                     IReadOnlyList<String>? AcceptedHashAlgorithms  = null,
+                                     Boolean                Ordering                = false,
+                                     Int32?                 AccuracyMs              = null,
+                                     Int32                  MaxRequestBytes         = TSAHTTPServer.DefaultMaxRequestBytes)
+    {
+
+        public const           String                 DefaultPath             = "/tsa";
+        public const           Int32                  MinMaxRequestBytes      = 256;
+        public const           Int32                  MaxMaxRequestBytes      = 1024 * 1024;
+        public const           Int32                  MinAccuracyMs           = 1;
+        public const           Int32                  MaxAccuracyMs           = 60_000;
+        public static readonly IReadOnlyList<String>  DefaultHashAlgorithms   = [ "SHA256", "SHA384", "SHA512" ];
+
+        public Boolean                IsEnabled
+            => Port.HasValue;
+
+        public String                 EffectivePath
+            => String.IsNullOrWhiteSpace(Path) ? DefaultPath : Path;
+
+        public String                 EffectivePolicy
+            => String.IsNullOrWhiteSpace(Policy) ? OIDMap.DefaultTsaPolicy : Policy;
+
+        public IReadOnlyList<String>  EffectiveAcceptedPolicies
+            => AcceptedPolicies ?? [];
+
+        public IReadOnlyList<String>  EffectiveAcceptedHashAlgorithms
+            => AcceptedHashAlgorithms is { Count: > 0 } list ? list : DefaultHashAlgorithms;
+
+        public Int32                  EffectiveMaxRequestBytes
+            => MaxRequestBytes is >= MinMaxRequestBytes and <= MaxMaxRequestBytes
+                   ? MaxRequestBytes
+                   : TSAHTTPServer.DefaultMaxRequestBytes;
+
+        public IReadOnlyList<String>  AcceptedHashAlgorithmOids()
+            => [ .. EffectiveAcceptedHashAlgorithms.Select(name => name switch {
+                        "SHA256" => OIDMap.Sha256,
+                        "SHA384" => OIDMap.Sha384,
+                        "SHA512" => OIDMap.Sha512,
+                        _        => OIDMap.Sha256
+                    }) ];
+
+        public static TSASettings Default { get; } = new ();
+
+    }
+
+
+    /// <summary>
     /// A machine that may make NTS key exchanges (and, where enabled, NTP
     /// queries) over SSH: its login name and the authorized_keys lines it signs
     /// in with.
@@ -374,7 +441,7 @@ namespace cloud.charging.open.NTSServer
         private static readonly HashSet<String> knownKeys = [
             "listen", "ntsKEOverTLS", "ntsKEPort", "tls", "ntpPort", "plainNTP", "ntpv5", "interleavedMode",
             "hostname", "ntpServer", "timeSource", "local", "upstream",
-            "rateLimit", "rateLimiter", "access", "ntpOverTLS", "ssh"
+            "rateLimit", "rateLimiter", "access", "ntpOverTLS", "tsa", "ssh"
         ];
 
         private static readonly HashSet<String> knownTLSKeys = [
@@ -399,6 +466,11 @@ namespace cloud.charging.open.NTSServer
 
         private static readonly HashSet<String> knownNTPOverTLSKeys = [
             "port", "clientCertificates", "idleTimeoutSeconds"
+        ];
+
+        private static readonly HashSet<String> knownTSAKeys = [
+            "port", "path", "tls", "policy", "acceptedPolicies",
+            "acceptedHashAlgorithms", "ordering", "accuracyMs", "maxRequestBytes"
         ];
 
         private static readonly HashSet<String> knownSSHKeys = [
@@ -512,6 +584,11 @@ namespace cloud.charging.open.NTSServer
         /// NTP over TLS after BSI TR-03109-5 § 7.
         /// </summary>
         public NTPOverTLSSettings            NTPOverTLS       { get; init; } = NTPOverTLSSettings.Default;
+
+        /// <summary>
+        /// Optional RFC 3161 Time Stamp Authority (Urdr) served on this node.
+        /// </summary>
+        public TSASettings                   TSA              { get; init; } = TSASettings.Default;
 
         /// <summary>
         /// Whether NTS-KE is served over SSH on the dedicated time-service SSH
@@ -1039,6 +1116,164 @@ namespace cloud.charging.open.NTSServer
 
             #endregion
 
+            #region tsa
+
+            if (json["tsa"] is JToken tsaToken && tsaToken.Type != JTokenType.Null)
+            {
+
+                if (tsaToken is not JObject tsa)
+                {
+                    Error = $"\"tsa\" of the \"{SectionName}\" section is no JSON object.";
+                    return false;
+                }
+
+                var tsaWhere = $"\"tsa\" of the \"{SectionName}\" section";
+
+                if (!CheckKnownKeys(tsa, knownTSAKeys, tsaWhere, out Error))
+                    return false;
+
+                if (!TryParsePort   (tsa, "port",            tsaWhere, out var tsaPort,       out Error) ||
+                    !TryReadString  (tsa, "path",            tsaWhere, out var tsaPathRaw,    out Error) ||
+                    !TryReadBoolean (tsa, "tls",      false, tsaWhere, out var tsaTLS,        out Error) ||
+                    !TryReadString  (tsa, "policy",          tsaWhere, out var tsaPolicyRaw,  out Error) ||
+                    !TryReadBoolean (tsa, "ordering", false, tsaWhere, out var tsaOrdering,   out Error) ||
+                    !TryReadInt32   (tsa, "accuracyMs",      tsaWhere, out var tsaAccuracyMs, out Error) ||
+                    !TryReadInt32   (tsa, "maxRequestBytes", tsaWhere, out var tsaMaxBytes,   out Error))
+                {
+                    return false;
+                }
+
+                var tsaPath = String.IsNullOrEmpty(tsaPathRaw) ? TSASettings.DefaultPath : tsaPathRaw;
+                if (!IsValidTSAPath(tsaPath))
+                {
+                    Error = $"\"tsa\".\"path\" of the \"{SectionName}\" section must start with '/' and contain no whitespace or control characters (at most 256 characters), not '{tsaPath}'.";
+                    return false;
+                }
+
+                var tsaPolicy = String.IsNullOrEmpty(tsaPolicyRaw) ? OIDMap.DefaultTsaPolicy : tsaPolicyRaw;
+                if (!IsValidOid(tsaPolicy))
+                {
+                    Error = $"\"tsa\".\"policy\" of the \"{SectionName}\" section is no valid OID: '{tsaPolicy}'.";
+                    return false;
+                }
+
+                var acceptedPolicies = new List<String>();
+                if (tsa["acceptedPolicies"] is JToken acceptedPoliciesToken && acceptedPoliciesToken.Type != JTokenType.Null)
+                {
+
+                    if (acceptedPoliciesToken is not JArray policiesArray)
+                    {
+                        Error = $"\"tsa\".\"acceptedPolicies\" of the \"{SectionName}\" section is a list of policy OIDs.";
+                        return false;
+                    }
+
+                    foreach (var entry in policiesArray)
+                    {
+                        if (entry.Type != JTokenType.String)
+                        {
+                            Error = $"\"tsa\".\"acceptedPolicies\" of the \"{SectionName}\" section holds '{entry}', which is not an OID string.";
+                            return false;
+                        }
+
+                        var oid = entry.Value<String>()?.Trim() ?? "";
+                        if (!IsValidOid(oid))
+                        {
+                            Error = $"\"tsa\".\"acceptedPolicies\" of the \"{SectionName}\" section contains invalid OID '{oid}'.";
+                            return false;
+                        }
+
+                        if (!acceptedPolicies.Contains(oid, StringComparer.Ordinal))
+                            acceptedPolicies.Add(oid);
+                    }
+
+                }
+
+                IReadOnlyList<String>? acceptedHashes = null;
+                if (tsa["acceptedHashAlgorithms"] is JToken hashesToken && hashesToken.Type != JTokenType.Null)
+                {
+
+                    if (hashesToken is not JArray hashesArray)
+                    {
+                        Error = $"\"tsa\".\"acceptedHashAlgorithms\" of the \"{SectionName}\" section is a list of hash algorithms (SHA256, SHA384, SHA512).";
+                        return false;
+                    }
+
+                    var parsedHashes = new List<String>();
+                    foreach (var entry in hashesArray)
+                    {
+                        if (entry.Type != JTokenType.String)
+                        {
+                            Error = $"\"tsa\".\"acceptedHashAlgorithms\" of the \"{SectionName}\" section holds '{entry}', which is not a hash algorithm name.";
+                            return false;
+                        }
+
+                        if (!TryNormalizeHashAlgorithm(entry.Value<String>(), out var normalized))
+                        {
+                            Error = $"\"tsa\".\"acceptedHashAlgorithms\" of the \"{SectionName}\" section names '{entry}', which is not supported (use SHA256, SHA384, SHA512).";
+                            return false;
+                        }
+
+                        if (!parsedHashes.Contains(normalized, StringComparer.Ordinal))
+                            parsedHashes.Add(normalized);
+                    }
+
+                    if (parsedHashes.Count == 0)
+                    {
+                        Error = $"\"tsa\".\"acceptedHashAlgorithms\" of the \"{SectionName}\" section must list at least one hash algorithm (SHA256, SHA384, SHA512).";
+                        return false;
+                    }
+
+                    acceptedHashes = parsedHashes;
+
+                }
+
+                if (tsaAccuracyMs.HasValue && (tsaAccuracyMs.Value < TSASettings.MinAccuracyMs || tsaAccuracyMs.Value > TSASettings.MaxAccuracyMs))
+                {
+                    Error = $"\"tsa\".\"accuracyMs\" of the \"{SectionName}\" section is from {TSASettings.MinAccuracyMs} to {TSASettings.MaxAccuracyMs}.";
+                    return false;
+                }
+
+                if (tsaMaxBytes.HasValue && (tsaMaxBytes.Value < TSASettings.MinMaxRequestBytes || tsaMaxBytes.Value > TSASettings.MaxMaxRequestBytes))
+                {
+                    Error = $"\"tsa\".\"maxRequestBytes\" of the \"{SectionName}\" section is from {TSASettings.MinMaxRequestBytes} to {TSASettings.MaxMaxRequestBytes}.";
+                    return false;
+                }
+
+                settings = settings with {
+                               TSA = new TSASettings(
+                                         Port:                    tsaPort,
+                                         Path:                    tsaPath,
+                                         TLS:                     tsaTLS,
+                                         Policy:                  tsaPolicy,
+                                         AcceptedPolicies:        acceptedPolicies,
+                                         AcceptedHashAlgorithms:  acceptedHashes,
+                                         Ordering:                tsaOrdering,
+                                         AccuracyMs:              tsaAccuracyMs,
+                                         MaxRequestBytes:         tsaMaxBytes ?? TSAHTTPServer.DefaultMaxRequestBytes
+                                     )
+                           };
+
+            }
+
+            if (settings.TSA.Port is IPPort configuredTSAPort)
+            {
+
+                if (settings.NTSKEOverTLS && configuredTSAPort == settings.NTSKEPort)
+                {
+                    Error = $"\"tsa\".\"port\" and \"ntsKEPort\" of the \"{SectionName}\" section cannot share the same TCP port ({configuredTSAPort}).";
+                    return false;
+                }
+
+                if (settings.NTPOverTLS.Port is IPPort ntpTLSPortForTSA && configuredTSAPort == ntpTLSPortForTSA)
+                {
+                    Error = $"\"tsa\".\"port\" and \"ntpOverTLS\".\"port\" of the \"{SectionName}\" section cannot share the same TCP port ({configuredTSAPort}).";
+                    return false;
+                }
+
+            }
+
+            #endregion
+
             #region ssh
 
             if (json["ssh"] is JToken sshToken && sshToken.Type != JTokenType.Null)
@@ -1110,6 +1345,12 @@ namespace cloud.charging.open.NTSServer
                 if (settings.NTPOverTLS.Port is IPPort ntpTLSPort && settings.SSHPort == ntpTLSPort)
                 {
                     Error = $"\"ssh\".\"port\" and \"ntpOverTLS\".\"port\" of the \"{SectionName}\" section cannot share the same TCP port ({settings.SSHPort}).";
+                    return false;
+                }
+
+                if (settings.TSA.Port is IPPort tsaPortForSSH && settings.SSHPort == tsaPortForSSH)
+                {
+                    Error = $"\"ssh\".\"port\" and \"tsa\".\"port\" of the \"{SectionName}\" section cannot share the same TCP port ({settings.SSHPort}).";
                     return false;
                 }
 
@@ -1256,6 +1497,17 @@ namespace cloud.charging.open.NTSServer
                        new JProperty("port",                    NTPOverTLS.Port?.ToUInt16()),
                        new JProperty("clientCertificates",      NTPOverTLS.ClientCertificates),
                        new JProperty("idleTimeoutSeconds",      NTPOverTLS.EffectiveIdleTimeout.TotalSeconds)
+                   )),
+                   new JProperty("tsa",              new JObject(
+                       new JProperty("port",                    TSA.Port?.ToUInt16()),
+                       new JProperty("path",                    TSA.EffectivePath),
+                       new JProperty("tls",                     TSA.TLS),
+                       new JProperty("policy",                  TSA.EffectivePolicy),
+                       new JProperty("acceptedPolicies",        new JArray(TSA.EffectiveAcceptedPolicies)),
+                       new JProperty("acceptedHashAlgorithms",  new JArray(TSA.EffectiveAcceptedHashAlgorithms)),
+                       new JProperty("ordering",                TSA.Ordering),
+                       new JProperty("accuracyMs",              TSA.AccuracyMs),
+                       new JProperty("maxRequestBytes",         TSA.EffectiveMaxRequestBytes)
                    )),
                    new JProperty("ssh",              SSHToJSON())
                );
@@ -1548,6 +1800,56 @@ namespace cloud.charging.open.NTSServer
             Value = token.Value<Boolean>();
             return true;
 
+        }
+
+        /// <summary>
+        /// Whether the given text is a valid TSA HTTP endpoint path: starts with '/',
+        /// at most 256 characters, and contains no whitespace, control characters or query string.
+        /// </summary>
+        public static Boolean IsValidTSAPath(String? Path)
+        {
+            if (String.IsNullOrEmpty(Path) || Path.Length > 256 || Path[0] != '/')
+                return false;
+
+            foreach (var c in Path)
+                if (c <= ' ' || c == '\x7F' || c == '?' || c == '#')
+                    return false;
+
+            return true;
+        }
+
+        /// <summary>
+        /// Whether the given text is a valid ASN.1 dotted-decimal OID.
+        /// </summary>
+        public static Boolean IsValidOid(String? Text)
+        {
+            if (String.IsNullOrWhiteSpace(Text) || Text.Length > 128)
+                return false;
+
+            try
+            {
+                _ = Asn1Writer.EncodeOidContent(Text.Trim());
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Normalize a TSA hash algorithm name ("sha256", "SHA-384", OID) to "SHA256", "SHA384" or "SHA512".
+        /// </summary>
+        public static Boolean TryNormalizeHashAlgorithm(String?                           Text,
+                                                        [NotNullWhen(true)] out String?   Normalized)
+        {
+            Normalized = (Text?.Trim().ToUpperInvariant()) switch {
+                "SHA256" or "SHA-256" or OIDMap.Sha256 => "SHA256",
+                "SHA384" or "SHA-384" or OIDMap.Sha384 => "SHA384",
+                "SHA512" or "SHA-512" or OIDMap.Sha512 => "SHA512",
+                _                                      => null
+            };
+            return Normalized is not null;
         }
 
         private static Boolean TryReadString(JObject                           JSON,

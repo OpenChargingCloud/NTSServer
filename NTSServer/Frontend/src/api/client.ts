@@ -215,6 +215,34 @@ export interface SigningKeyRetired {
     signingKeys:  SigningKey[];
 }
 
+/** The TSA signing certificate (critical id-kp-timeStamping EKU) shown on /ntsServer. */
+export interface TSACertificate {
+    subject:        string;
+    fingerprint:    string;
+    notAfter:       string;
+    source:         string;
+    selfSigned:     boolean;
+    intermediates:  number;
+    pem:            string;
+}
+
+/** RFC 3161 Time Stamp Authority status: part of GET /ntsServer. */
+export interface TSAStatus {
+    enabled:                 boolean;
+    served:                  boolean;
+    port:                    number | null;
+    path:                    string;
+    tls:                     boolean;
+    url:                     string | null;
+    policy:                  string;
+    acceptedPolicies:        string[];
+    acceptedHashAlgorithms:  string[];
+    ordering:                boolean;
+    accuracyMs:              number | null;
+    maxRequestBytes:         number;
+    certificate:             TSACertificate | null;
+}
+
 /** How the time server stands: GET /ntsServer. */
 export interface TimeServerStatus {
     timeSource:    TimeSource;
@@ -227,6 +255,7 @@ export interface TimeServerStatus {
     ntsKE:         { enabled?: boolean; port: number; tls: NTSKEIdentity };
     ntp:           { port: number; advertised: string | null; plainNTP?: boolean; ntpv5?: boolean; interleavedMode?: InterleavedMode };
     ntpOverTLS?:   { enabled: boolean; port: number | null; clientCertificates: boolean; idleTimeoutSeconds: number };
+    tsa?:          TSAStatus;
     rateLimit?:    boolean;
     access?:       { everyone: boolean; allow: string[]; deny: string[] };
     ssh:           { enabled: boolean; served: boolean; port?: number; subsystem: string;
@@ -339,6 +368,19 @@ export interface NTPOverTLSSettings {
     idleTimeoutSeconds:  number;
 }
 
+/** Co-located RFC 3161 Time Stamp Authority (Urdr) settings. */
+export interface TSASettings {
+    port:                    number | null;
+    path:                    string;
+    tls:                     boolean;
+    policy:                  string;
+    acceptedPolicies:        string[];
+    acceptedHashAlgorithms:  string[];
+    ordering:                boolean;
+    accuracyMs:              number | null;
+    maxRequestBytes:         number;
+}
+
 /** Direct PEM file paths configured for NTS-KE over TLS and NTP over TLS. */
 export interface TLSCertificateFiles {
     fullchain:   string | null;
@@ -364,6 +406,7 @@ export interface TimeServerSettings {
     rateLimiter?:      RateLimiterSettings;
     access?:           AccessListSettings;
     ntpOverTLS?:       NTPOverTLSSettings;
+    tsa?:              TSASettings;
     ssh:               { enabled: boolean; port?: number; ntp?: boolean; clients: NTSClientEntry[] };
 }
 
@@ -389,6 +432,7 @@ export interface TimeServerSettingsChange {
     rateLimiter?:      { [K in keyof RateLimiterSettings]?: RateLimiterSettings[K] | null };
     access?:           AccessListSettings | null;
     ntpOverTLS?:       { [K in keyof NTPOverTLSSettings]?:  NTPOverTLSSettings[K]  | null };
+    tsa?:              { [K in keyof TSASettings]?:         TSASettings[K]         | null };
 }
 
 /** What a change came to: the settings in effect now, what changed - "ntpPort", "upstream.group" - and what whoever changed it has to know. */

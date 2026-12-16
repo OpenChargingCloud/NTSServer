@@ -171,10 +171,23 @@ describe('the time server', () => {
             ntsKE:       { enabled: false, port: 4460, tls: (status(false)['ntsKE'] as { tls: unknown }).tls },
             ntp:         { port: 123, advertised: 'time.lan:123', plainNTP: false, ntpv5: true, interleavedMode: 'authenticatedOnly' },
             ntpOverTLS:  { enabled: true, port: 4461, clientCertificates: true, idleTimeoutSeconds: 30 },
+            tsa:         {
+                             enabled: true, served: true, port: 4464, path: '/tsa', tls: true,
+                             url: 'https://0.0.0.0:4464/tsa', policy: '1.3.6.1.4.1.99999.1.1',
+                             acceptedPolicies: [], acceptedHashAlgorithms: [ 'SHA256', 'SHA384', 'SHA512' ],
+                             ordering: true, accuracyMs: null, maxRequestBytes: 16384,
+                             certificate: {
+                                 subject: 'CN=time.lan TSA, O=OpenChargingCloud',
+                                 fingerprint: 'DEADBEEF', notAfter: '2031-12-16T00:00:00Z',
+                                 source: 'self-signed', selfSigned: true, intermediates: 0,
+                                 pem
+                             }
+                         },
             access:      { everyone: false, allow: [ '192.168.1.0/24' ], deny: [ '10.0.0.0/8' ] },
             ssh:         { ...(status(false)['ssh'] as Record<string, unknown>), ntp: true, ntpServed: true, ntpSubsystem: 'ntp@open.charging.cloud' },
             metrics:     { ntpRequestsReceived: 12, ntpResponsesSent: 11, ntpPlainRequestsIgnored: 4, ntpv5ResponsesSent: 5,
-                           ntpOverTLSResponsesSent: 3, ntpOverSSHRequestsReceived: 2, ntpRequestsDenied: 0 }
+                           ntpOverTLSResponsesSent: 3, ntpOverSSHRequestsReceived: 2, ntpRequestsDenied: 0,
+                           tsaRequestsReceived: 7, tsaTokensGranted: 6 }
         };
 
         const root = await open(timeServerPage, '/ntsServer', [ 'timeserver:read' ],
@@ -186,10 +199,14 @@ describe('the time server', () => {
         assert.match(root.querySelector('#ntp')!.textContent!, /TCP 4461, on 0\.0\.0\.0 \(client certificate required\)/);
         assert.match(root.querySelector('#ntp')!.textContent!, /allow 192\.168\.1\.0\/24; deny 10\.0\.0\.0\/8/);
         assert.match(root.querySelector('#ntske-ssh')!.textContent!, /ntp@open\.charging\.cloud/);
+        assert.match(root.querySelector('#tsa-status')!.textContent!, /https:\/\/0\.0\.0\.0:4464\/tsa/);
+        assert.equal(root.querySelector('#tsa-fingerprint')!.textContent, 'DEADBEEF');
+        assert.equal(root.querySelector('#tsa-pem')!.textContent, pem);
         assert.match(root.querySelector('#answered')!.textContent!, /Plain NTP requests ignored\s+4/);
         assert.match(root.querySelector('#answered')!.textContent!, /NTPv5 answers\s+5/);
         assert.match(root.querySelector('#answered')!.textContent!, /NTP-over-TLS answers\s+3/);
         assert.match(root.querySelector('#answered')!.textContent!, /NTP-over-SSH requests\s+2/);
+        assert.match(root.querySelector('#answered')!.textContent!, /TSA tokens granted\s+6/);
         assert.doesNotMatch(root.querySelector('#answered')!.textContent!, /denied by access list/, 'zero optional counters stay hidden');
 
     });

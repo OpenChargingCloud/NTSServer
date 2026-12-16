@@ -66,6 +66,7 @@ export const timeServerSettingsPage: Page = {
                         ${timeSourceCard(settings)}
                         ${listeningCard(settings)}
                         ${ntpOverTLSCard(settings)}
+                        ${tsaCard(settings)}
                         ${accessCard(settings)}
                         ${namesCard(settings)}
                     </div>
@@ -338,6 +339,95 @@ export const timeServerSettingsPage: Page = {
         }
 
 
+        /** Co-located RFC 3161 Time Stamp Authority (Urdr), running on ServedClock and failing closed when unsynchronized. */
+        function tsaCard(Settings: TimeServerSettings): TemplateResult {
+
+            const tsa    = Settings.tsa;
+            const hashes = new Set((tsa?.acceptedHashAlgorithms ?? [ 'SHA256', 'SHA384', 'SHA512' ]).map(h => h.toUpperCase()));
+            const extra  = (tsa?.acceptedPolicies ?? []).join('\n');
+
+            return html`
+                <section class="card" id="tsa">
+
+                    <h2><i class="fa-solid fa-stamp"></i> Time Stamp Authority (RFC 3161)</h2>
+
+                    <div class="form-stack">
+
+                        <label>TCP port
+                            <input type="number" name="tsaPort" min="1" max="65535" step="1"
+                                   value="${tsa?.port ?? ''}" placeholder="off" ?disabled=${!mayChange} />
+                            <span class="hint">
+                                RFC 3161 Time-Stamp Protocol (Urdr) over HTTP/HTTPS on the listening address above,
+                                stamped with this server's disciplined clock and refusing tokens when unsynchronized.
+                                Empty, the TSA endpoint is off.
+                            </span>
+                        </label>
+
+                        <label>HTTP path
+                            <input type="text" name="tsaPath" spellcheck="false" autocomplete="off"
+                                   value="${tsa?.path ?? '/tsa'}" placeholder="/tsa" ?disabled=${!mayChange} />
+                            <span class="hint">URL path accepting <code>POST</code> with <code>application/timestamp-query</code> (e.g. <code>/tsa</code> or <code>/</code>).</span>
+                        </label>
+
+                        <label class="checkbox">
+                            <input type="checkbox" name="tsaTLS" ?checked=${tsa?.tls ?? false} ?disabled=${!mayChange} />
+                            Serve over HTTPS (TLS)
+                            <span class="hint">Shows the same TLS server identity as NTS-KE over TLS.</span>
+                        </label>
+
+                        <label>Default policy OID
+                            <input type="text" name="tsaPolicy" spellcheck="false" autocomplete="off"
+                                   value="${tsa?.policy ?? '1.3.6.1.4.1.99999.1.1'}" ?disabled=${!mayChange} />
+                        </label>
+
+                        <label>Additional accepted policy OIDs
+                            <textarea name="tsaAcceptedPolicies" rows="2" spellcheck="false" ?disabled=${!mayChange}
+                                      placeholder="none"
+                                      .defaultValue=${extra}></textarea>
+                            <span class="hint">One OID per line or separated by commas. The default policy above is always accepted.</span>
+                        </label>
+
+                        <fieldset class="checkbox-group">
+                            <legend>Accepted MessageImprint hash algorithms</legend>
+                            <label class="checkbox">
+                                <input type="checkbox" name="tsaHashSHA256" ?checked=${hashes.has('SHA256')} ?disabled=${!mayChange} />
+                                SHA-256
+                            </label>
+                            <label class="checkbox">
+                                <input type="checkbox" name="tsaHashSHA384" ?checked=${hashes.has('SHA384')} ?disabled=${!mayChange} />
+                                SHA-384
+                            </label>
+                            <label class="checkbox">
+                                <input type="checkbox" name="tsaHashSHA512" ?checked=${hashes.has('SHA512')} ?disabled=${!mayChange} />
+                                SHA-512
+                            </label>
+                        </fieldset>
+
+                        <label class="checkbox">
+                            <input type="checkbox" name="tsaOrdering" ?checked=${tsa?.ordering ?? false} ?disabled=${!mayChange} />
+                            Guarantee strictly increasing timestamps (<code>ordering</code>)
+                            <span class="hint">Sets RFC 3161 <code>ordering = true</code> so tokens from this server can be strictly ordered by <code>genTime</code>.</span>
+                        </label>
+
+                        <label>Accuracy (ms)
+                            <input type="number" name="tsaAccuracyMs" min="1" max="60000" step="1"
+                                   value="${tsa?.accuracyMs ?? ''}" placeholder="automatic" ?disabled=${!mayChange} />
+                            <span class="hint">Empty derives the signed accuracy automatically from the clock's dispersion (falling back to 1 s).</span>
+                        </label>
+
+                        <label>Maximum request size (bytes)
+                            <input type="number" name="tsaMaxRequestBytes" min="256" max="1048576" step="1"
+                                   value="${tsa?.maxRequestBytes ?? 16384}" ?disabled=${!mayChange} />
+                        </label>
+
+                    </div>
+
+                </section>
+            `;
+
+        }
+
+
         /** Network access lists (RFC 8633 § 5.1) for NTP, NTS-KE over TLS and NTP over TLS. */
         function accessCard(Settings: TimeServerSettings): TemplateResult {
 
@@ -540,6 +630,21 @@ export function changeFrom(Form: HTMLFormElement): TimeServerSettingsChange {
                               port:                number('ntpOverTLSPort'),
                               clientCertificates:  input('ntpOverTLSClientCertificates')?.checked ?? false,
                               idleTimeoutSeconds:  number('ntpOverTLSIdleTimeoutSeconds')
+                          },
+        tsa:              {
+                              port:                    number('tsaPort'),
+                              path:                    text('tsaPath'),
+                              tls:                     input('tsaTLS')?.checked ?? false,
+                              policy:                  text('tsaPolicy'),
+                              acceptedPolicies:        networks('tsaAcceptedPolicies'),
+                              acceptedHashAlgorithms:  [
+                                                           ...(input('tsaHashSHA256')?.checked ? [ 'SHA256' ] : []),
+                                                           ...(input('tsaHashSHA384')?.checked ? [ 'SHA384' ] : []),
+                                                           ...(input('tsaHashSHA512')?.checked ? [ 'SHA512' ] : [])
+                                                       ],
+                              ordering:                input('tsaOrdering')?.checked ?? false,
+                              accuracyMs:              number('tsaAccuracyMs'),
+                              maxRequestBytes:         number('tsaMaxRequestBytes')
                           },
         access:           {
                               allow:  networks('accessAllow'),

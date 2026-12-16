@@ -67,6 +67,7 @@ export const timeServerPage: Page = {
                     ${ntsKECard(status)}
                     ${ntpCard(status)}
                     ${sshCard(status)}
+                    ${status.tsa !== undefined ? tsaCard(status) : nothing}
                     ${masterKeysCard(status.masterKeys)}
                     ${signingKeysCard(status.signingKeys)}
                     ${answeredCard(status)}
@@ -320,6 +321,59 @@ export const timeServerPage: Page = {
                         ${kv('NTS clients',  html`<a href="${toURL('/ntsServer/clients')}">${ssh.clients.length} - ${enabled} of them switched on</a>`)}
                         ${kv('Key exchanges', html`<span id="ssh-exchanges">${served} served and ${refused} turned away since the start${last !== undefined ? `, the last served ${formatSince(last)}` : ''}</span>`)}
                     </div>
+
+                </section>
+            `;
+
+        }
+
+
+        /** Co-located RFC 3161 Time Stamp Authority (Urdr): endpoint, policy and signing certificate. */
+        function tsaCard(Status: TimeServerStatus): TemplateResult {
+
+            const tsa  = Status.tsa!;
+            const cert = tsa.certificate;
+
+            return html`
+                <section class="card" id="tsa-status">
+
+                    <h2><i class="fa-solid fa-stamp"></i> Time Stamp Authority (RFC 3161)</h2>
+
+                    <p class="nts-state">
+                        ${tsa.served
+                              ? html`<span class="chip ok">served</span> <code>${tsa.url ?? ''}</code>`
+                              : html`<span class="chip">${tsa.enabled ? 'switched on, waiting for time' : 'off'}</span>`}
+                    </p>
+
+                    <div class="kv-list">
+                        ${tsa.enabled
+                              ? html`
+                                  ${kv('Endpoint',   html`<code>${tsa.url ?? ''}</code> (${tsa.tls ? 'HTTPS / TLS' : 'HTTP'})`)}
+                                  ${kv('Policy',     html`<code>${tsa.policy}</code>${tsa.acceptedPolicies.length > 0 ? html` (+ ${tsa.acceptedPolicies.join(', ')})` : nothing}`)}
+                                  ${kv('Hashes',     tsa.acceptedHashAlgorithms.join(', '))}
+                                  ${kv('Ordering',   tsa.ordering ? 'yes (strictly increasing genTime)' : 'no')}
+                                  ${kv('Accuracy',   tsa.accuracyMs !== null ? `${tsa.accuracyMs} ms` : 'automatic (from clock dispersion)')}
+                              `
+                              : html`
+                                  ${kv('Endpoint',   html`switched off - configure a TCP port on the <a href="${toURL('/ntsServer/settings')}">Settings</a> page`)}
+                              `}
+                        ${cert !== null ? html`
+                            ${kv('Signing cert',  cert.subject)}
+                            ${kv('Valid until',   formatTimestamp(cert.notAfter))}
+                            ${cert.intermediates > 0 ? kv('Intermediates', `${cert.intermediates} CA certificate(s)`) : nothing}
+                            ${kv('SHA-256',       html`<code id="tsa-fingerprint">${cert.fingerprint}</code>`)}
+                            ${kv('Source',        cert.source)}
+                        ` : nothing}
+                    </div>
+
+                    ${cert !== null ? html`
+                        <pre class="pem" id="tsa-pem">${cert.pem}</pre>
+
+                        <div class="form-actions">
+                            <button type="button" class="btn small" id="copy-tsa-pem" @click=${(event: Event) => void copy(cert.pem, event.currentTarget as HTMLElement)}>Copy</button>
+                            <button type="button" class="btn small" id="download-tsa-pem" @click=${() => download('tsa-signing.pem', cert.pem)}>Download</button>
+                        </div>
+                    ` : nothing}
 
                 </section>
             `;
@@ -801,7 +855,13 @@ const metricWords: Record<string, string> = {
     ntpOverSSHChannelsOpened:         'NTP-over-SSH channels opened',
     ntpOverSSHChannelsRejected:       'NTP-over-SSH channels refused',
     ntpOverSSHRequestsReceived:       'NTP-over-SSH requests',
-    ntpOverSSHProtocolErrors:         'NTP-over-SSH protocol errors'
+    ntpOverSSHProtocolErrors:         'NTP-over-SSH protocol errors',
+    tsaRequestsReceived:              'TSA requests',
+    tsaTokensGranted:                 'TSA tokens granted',
+    tsaRequestsRejected:              'TSA requests rejected',
+    tsaTimeNotAvailable:              'TSA refused (time not available)',
+    tsaRequestsDenied:                'TSA requests denied by access list',
+    tsaErrors:                        'TSA internal errors'
 };
 
 /** Optional-transport and policy-denial counters shown once they have counted something. */
@@ -824,7 +884,13 @@ const nonzeroOnlyMetrics = new Set<string>([
     'ntpOverSSHChannelsOpened',
     'ntpOverSSHChannelsRejected',
     'ntpOverSSHRequestsReceived',
-    'ntpOverSSHProtocolErrors'
+    'ntpOverSSHProtocolErrors',
+    'tsaRequestsReceived',
+    'tsaTokensGranted',
+    'tsaRequestsRejected',
+    'tsaTimeNotAvailable',
+    'tsaRequestsDenied',
+    'tsaErrors'
 ]);
 
 /** The file the certificate is downloaded as: named after the first name it is made out to. */

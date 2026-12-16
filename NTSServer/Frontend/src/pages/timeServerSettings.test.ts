@@ -33,6 +33,12 @@ function settingsOf(): Record<string, unknown> {
         rateLimiter:      { minimumIntervalSeconds: 2, burst: 8, kissIntervalSeconds: 30, maxKissesPerSecond: 4 },
         access:           { allow: [], deny: [] },
         ntpOverTLS:       { port: null, clientCertificates: false, idleTimeoutSeconds: 30 },
+        tsa:              {
+                              port: null, path: '/tsa', tls: false,
+                              policy: '1.3.6.1.4.1.99999.1.1', acceptedPolicies: [],
+                              acceptedHashAlgorithms: [ 'SHA256', 'SHA384', 'SHA512' ],
+                              ordering: false, accuracyMs: null, maxRequestBytes: 16384
+                          },
         ssh:              { enabled: true, ntp: false, clients: [] }
     };
 
@@ -135,6 +141,13 @@ describe('the settings of the time server', () => {
         type(field(root, '#settings', 'ntpOverTLSPort'), '4461');
         change(field<HTMLInputElement>(root, '#settings', 'ntpOverTLSClientCertificates'), true);
 
+        type(field(root, '#settings', 'tsaPort'), '4464');
+        type(field(root, '#settings', 'tsaPath'), '/rfc3161');
+        change(field<HTMLInputElement>(root, '#settings', 'tsaTLS'), true);
+        change(field<HTMLInputElement>(root, '#settings', 'tsaOrdering'), true);
+        change(field<HTMLInputElement>(root, '#settings', 'tsaHashSHA384'), false);
+        type(field(root, '#settings', 'tsaAccuracyMs'), '500');
+
         type(field<HTMLTextAreaElement>(root, '#settings', 'accessAllow'), '192.168.1.0/24, fd00::/64');
         type(field<HTMLTextAreaElement>(root, '#settings', 'accessDeny'),  '10.0.0.0/8');
 
@@ -148,6 +161,12 @@ describe('the settings of the time server', () => {
         assert.equal(sent['ntpv5'],           true);
         assert.equal(sent['interleavedMode'], 'authenticatedOnly');
         assert.deepEqual(sent['ntpOverTLS'],  { port: 4461, clientCertificates: true, idleTimeoutSeconds: 30 });
+        assert.deepEqual(sent['tsa'],         {
+            port: 4464, path: '/rfc3161', tls: true,
+            policy: '1.3.6.1.4.1.99999.1.1', acceptedPolicies: [],
+            acceptedHashAlgorithms: [ 'SHA256', 'SHA512' ],
+            ordering: true, accuracyMs: 500, maxRequestBytes: 16384
+        });
         assert.deepEqual(sent['access'],      { allow: [ '192.168.1.0/24', 'fd00::/64' ], deny: [ '10.0.0.0/8' ] });
         assert.deepEqual(sent['rateLimiter'], { minimumIntervalSeconds: 2, burst: 8, kissIntervalSeconds: 30, maxKissesPerSecond: 4 });
 
