@@ -927,6 +927,244 @@ namespace cloud.charging.open.NTSServer.Tests
 
         #endregion
 
+        #region CoLocatedTSA_CertificateDownload_CAChainImport_Persistence_AndSelfSignedRotation()
+
+        [Test]
+        [CancelAfter(30000)]
+        public async Task CoLocatedTSA_CertificateDownload_CAChainImport_Persistence_AndSelfSignedRotation(CancellationToken CancellationToken)
+        {
+
+            var tsaPort = TestPorts.Free();
+            var node    = await Started(
+                              new JObject(
+                                  new JProperty("tsa", new JObject(
+                                      new JProperty("port", tsaPort.ToUInt16()),
+                                      new JProperty("path", "/tsa")
+                                  ))
+                              )
+                          );
+
+            var initialFingerprint = node.Host.TSAIdentity!.Fingerprint;
+            Assert.That(node.StatusJSON()["tsa"]?["certificateUrl"]?.Value<String>(), Does.EndWith($":{tsaPort}/tsa/certificate.pem"));
+
+            using var anon  = new HttpClient();
+            using var admin = new HttpClient();
+            admin.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
+                                                            "Basic",
+                                                            Convert.ToBase64String(Encoding.UTF8.GetBytes($"{WWCPNode.DefaultAdminUser}:{node.GeneratedPassword}"))
+                                                        );
+
+            // 1. Trust anchor download works directly at <tsaPath>/certificate.pem and via authenticated API.
+            var directPemResp = await anon.GetAsync($"http://127.0.0.1:{tsaPort}/tsa/certificate.pem", CancellationToken);
+            var directPem     = await directPemResp.Content.ReadAsStringAsync(CancellationToken);
+            Assert.Multiple(() => {
+                Assert.That((Int32) directPemResp.StatusCode, Is.EqualTo(200));
+                Assert.That(directPemResp.Content.Headers.ContentType?.MediaType, Is.EqualTo("application/x-pem-file"));
+                Assert.That(directPem, Is.EqualTo(node.Host.TSAIdentity!.CertificatePEM));
+            });
+
+            var unauthApiPem = await anon.GetAsync($"{node.APIURL}v1/ntsServer/tsa/certificate.pem", CancellationToken);
+            Assert.That((Int32) unauthApiPem.StatusCode, Is.EqualTo(401));
+
+            var apiPemResp = await admin.GetAsync($"{node.APIURL}v1/ntsServer/tsa/certificate.pem", CancellationToken);
+            var apiPem     = await apiPemResp.Content.ReadAsStringAsync(CancellationToken);
+            Assert.Multiple(() => {
+                Assert.That((Int32) apiPemResp.StatusCode, Is.EqualTo(200));
+                Assert.That(apiPemResp.Content.Headers.ContentType?.MediaType, Is.EqualTo("application/x-pem-file"));
+                Assert.That(apiPem, Is.EqualTo(directPem));
+            });
+
+            // 2. Build a 3-tier CA chain (Root CA -> Intermediate CA -> TSA Leaf with critical id-kp-timeStamping EKU).
+            var now = DateTimeOffset.UtcNow;
+
+            using var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var rootReq = new CertificateRequest("CN=Test CPO Root CA, O=OpenChargingCloud", rootKey, HashAlgorithmName.SHA256);
+            rootReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            rootReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+            rootReq.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(rootReq.PublicKey, false));
+            using var rootCert = rootReq.CreateSelfSigned(now.AddDays(-1), now.AddYears(10));
+
+            using var interKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var interReq = new CertificateRequest("CN=Test CPO TSA Intermediate CA, O=OpenChargingCloud", interKey, HashAlgorithmName.SHA256);
+            interReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, true, 0, true));
+            interReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+            interReq.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(interReq.PublicKey, false));
+            using var interCert = interReq.Create(rootCert, now.AddDays(-1), now.AddYears(5), [ 1, 2, 3, 4 ]);
+            using var interCertWithKey = interCert.CopyWithPrivateKey(interKey);
+
+            // 2a. Certificate WITHOUT critical id-kp-timeStamping EKU must be rejected (400 Bad Request).
+            using var badLeafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var badReq = new CertificateRequest("CN=Not A TSA, O=OpenChargingCloud", badLeafKey, HashAlgorithmName.SHA256);
+            badReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+            badReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([ new Oid("1.3.6.1.5.5.7.3.1") ], critical: false));
+            using var badLeafCert = badReq.Create(interCertWithKey, now.AddHours(-1), now.AddYears(1), [ 9, 9, 1 ]);
+
+            var badUpload = await admin.PutAsync(
+                                $"{node.APIURL}v1/ntsServer/tsa/certificate",
+                                new StringContent(
+                                    new JObject(
+                                        new JProperty("pem",        PemEncoding.WriteString("CERTIFICATE", badLeafCert.RawData)),
+                                        new JProperty("privateKey", PemEncoding.WriteString("PRIVATE KEY", badLeafKey.ExportPkcs8PrivateKey()))
+                                    ).ToString(),
+                                    Encoding.UTF8,
+                                    "application/json"),
+                                CancellationToken);
+            Assert.That((Int32) badUpload.StatusCode, Is.EqualTo(400));
+            Assert.That(await badUpload.Content.ReadAsStringAsync(CancellationToken), Does.Contain("critical"));
+            Assert.That(node.Host.TSAIdentity!.Fingerprint, Is.EqualTo(initialFingerprint));
+
+            // 2b. Valid ECDSA TSA leaf + intermediate chain, first tested with mismatched private key -> 400.
+            using var tsaLeafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var tsaReq = new CertificateRequest("CN=CPO Legal TSA 1, O=OpenChargingCloud", tsaLeafKey, HashAlgorithmName.SHA256);
+            tsaReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+            tsaReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.NonRepudiation, true));
+            tsaReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([ new Oid(OIDMap.EkuTimeStamping) ], critical: true));
+            tsaReq.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(tsaReq.PublicKey, false));
+            using var tsaLeafCert = tsaReq.Create(interCertWithKey, now.AddHours(-1), now.AddYears(2), [ 10, 20, 30 ]);
+            var expectedEcFingerprint = Convert.ToHexString(SHA256.HashData(tsaLeafCert.RawData));
+
+            var chainPem = PemEncoding.WriteString("CERTIFICATE", tsaLeafCert.RawData) + "\n" +
+                           PemEncoding.WriteString("CERTIFICATE", interCert.RawData)   + "\n";
+
+            var wrongKeyUpload = await admin.PutAsync(
+                                     $"{node.APIURL}v1/ntsServer/tsa/certificate",
+                                     new StringContent(
+                                         new JObject(
+                                             new JProperty("pem",        chainPem),
+                                             new JProperty("privateKey", PemEncoding.WriteString("PRIVATE KEY", badLeafKey.ExportPkcs8PrivateKey()))
+                                         ).ToString(),
+                                         Encoding.UTF8,
+                                         "application/json"),
+                                     CancellationToken);
+            Assert.That((Int32) wrongKeyUpload.StatusCode, Is.EqualTo(400));
+            Assert.That(await wrongKeyUpload.Content.ReadAsStringAsync(CancellationToken), Does.Contain("does not match"));
+
+            // 3. Install valid PEM chain + key live (must NOT recreate NTP/NTS-KE generations).
+            var generationsBefore = node.Host.Generations;
+            var pemInstall = await admin.PutAsync(
+                                 $"{node.APIURL}v1/ntsServer/tsa/certificate",
+                                 new StringContent(
+                                     new JObject(
+                                         new JProperty("pem",        chainPem),
+                                         new JProperty("privateKey", PemEncoding.WriteString("PRIVATE KEY", tsaLeafKey.ExportPkcs8PrivateKey()))
+                                     ).ToString(),
+                                     Encoding.UTF8,
+                                     "application/json"),
+                                 CancellationToken);
+            var pemInstallDoc = JObject.Parse(await pemInstall.Content.ReadAsStringAsync(CancellationToken));
+            Assert.Multiple(() => {
+                Assert.That((Int32) pemInstall.StatusCode, Is.EqualTo(200), pemInstallDoc.ToString());
+                Assert.That(pemInstallDoc["certificate"]?["fingerprint"]?.Value<String>(),   Is.EqualTo(expectedEcFingerprint));
+                Assert.That(pemInstallDoc["certificate"]?["selfSigned"]?.Value<Boolean>(),   Is.False);
+                Assert.That(pemInstallDoc["certificate"]?["intermediates"]?.Value<Int32>(),  Is.EqualTo(1));
+                Assert.That(pemInstallDoc["certificate"]?["issuer"]?.Value<String>(),        Does.Contain("Test CPO TSA Intermediate CA"));
+                Assert.That(node.Host.Generations, Is.EqualTo(generationsBefore), "Replacing TSA cert must not recreate NTP/NTS-KE");
+            });
+
+            // Verify the client trusting ONLY the Root CA verifies a freshly issued RFC 3161 token using the embedded intermediate!
+            using (var rootClient = new TSAClient(
+                                        $"http://127.0.0.1:{tsaPort}/tsa",
+                                        TrustedRootCertificates: new X509Certificate2Collection { rootCert },
+                                        DNSClient:               null))
+            {
+                var token = await rootClient.GetTimestamp("ca-chain-pem-test"u8.ToArray(), CancellationToken: CancellationToken);
+                Assert.That(token.TstInfo.GenTime, Is.GreaterThan(now.AddMinutes(-5).UtcDateTime));
+            }
+
+            // Direct /tsa/certificate.pem now serves both leaf and intermediate certificates.
+            var updatedDirectPem = await anon.GetStringAsync($"http://127.0.0.1:{tsaPort}/tsa/certificate.pem", CancellationToken);
+            Assert.That(updatedDirectPem.Split("-----BEGIN CERTIFICATE-----").Length - 1, Is.EqualTo(2));
+
+            // Persistence: reloading tsa-signing.pfx from disk preserves leaf fingerprint and intermediate chain!
+            using (var reloaded = TSASigningIdentity.LoadOrCreate(node.Directory, node.Settings.Hostname, node.Clock))
+            {
+                Assert.Multiple(() => {
+                    Assert.That(reloaded.Fingerprint, Is.EqualTo(expectedEcFingerprint));
+                    Assert.That(reloaded.Chain.Count, Is.EqualTo(1));
+                    Assert.That(reloaded.IsSelfSigned, Is.False);
+                });
+            }
+
+            // 4. Install a password-protected PKCS#12 (.pfx) bundle with an RSA-2048 TSA leaf + intermediate.
+            using var rsaKey = RSA.Create(2048);
+            var rsaReq = new CertificateRequest("CN=CPO Legal TSA RSA, O=OpenChargingCloud", rsaKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            rsaReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+            rsaReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.NonRepudiation, true));
+            rsaReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([ new Oid(OIDMap.EkuTimeStamping) ], critical: true));
+            rsaReq.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(rsaReq.PublicKey, false));
+            using var rsaLeafCert        = rsaReq.Create(interCert.SubjectName, X509SignatureGenerator.CreateForECDsa(interKey), now.AddHours(-1), now.AddYears(2), [ 40, 50, 60 ]);
+            using var rsaLeafCertWithKey = rsaLeafCert.CopyWithPrivateKey(rsaKey);
+            var expectedRsaFingerprint   = Convert.ToHexString(SHA256.HashData(rsaLeafCert.RawData));
+
+            var pfxCollection = new X509Certificate2Collection { rsaLeafCertWithKey, interCert };
+            var pfxBytes      = pfxCollection.Export(X509ContentType.Pkcs12, "secret123")!;
+            var pfxBase64     = Convert.ToBase64String(pfxBytes);
+
+            var wrongPwdResp = await admin.PutAsync(
+                                   $"{node.APIURL}v1/ntsServer/tsa/certificate",
+                                   new StringContent(
+                                       new JObject(
+                                           new JProperty("pkcs12",   pfxBase64),
+                                           new JProperty("password", "wrong-password")
+                                       ).ToString(),
+                                       Encoding.UTF8,
+                                       "application/json"),
+                                   CancellationToken);
+            Assert.That((Int32) wrongPwdResp.StatusCode, Is.EqualTo(400));
+
+            var pfxInstall = await admin.PutAsync(
+                                 $"{node.APIURL}v1/ntsServer/tsa/certificate",
+                                 new StringContent(
+                                     new JObject(
+                                         new JProperty("pkcs12",   pfxBase64),
+                                         new JProperty("password", "secret123")
+                                     ).ToString(),
+                                     Encoding.UTF8,
+                                     "application/json"),
+                                 CancellationToken);
+            var pfxInstallDoc = JObject.Parse(await pfxInstall.Content.ReadAsStringAsync(CancellationToken));
+            Assert.Multiple(() => {
+                Assert.That((Int32) pfxInstall.StatusCode, Is.EqualTo(200), pfxInstallDoc.ToString());
+                Assert.That(pfxInstallDoc["certificate"]?["fingerprint"]?.Value<String>(),  Is.EqualTo(expectedRsaFingerprint));
+                Assert.That(pfxInstallDoc["certificate"]?["intermediates"]?.Value<Int32>(), Is.EqualTo(1));
+            });
+
+            using (var rootClient = new TSAClient(
+                                        $"http://127.0.0.1:{tsaPort}/tsa",
+                                        TrustedRootCertificates: new X509Certificate2Collection { rootCert },
+                                        DNSClient:               null))
+            {
+                var token = await rootClient.GetTimestamp("ca-chain-pfx-rsa-test"u8.ToArray(), CancellationToken: CancellationToken);
+                Assert.That(token.TstInfo.GenTime, Is.GreaterThan(now.AddMinutes(-5).UtcDateTime));
+            }
+
+            // 5. Regenerate a fresh self-signed certificate via POST /api/v1/ntsServer/tsa/certificate/self-signed.
+            var regenResp = await admin.PostAsync($"{node.APIURL}v1/ntsServer/tsa/certificate/self-signed", content: null, CancellationToken);
+            var regenDoc  = JObject.Parse(await regenResp.Content.ReadAsStringAsync(CancellationToken));
+            var regenFp   = regenDoc["certificate"]?["fingerprint"]?.Value<String>();
+            Assert.Multiple(() => {
+                Assert.That((Int32) regenResp.StatusCode, Is.EqualTo(200), regenDoc.ToString());
+                Assert.That(regenDoc["certificate"]?["selfSigned"]?.Value<Boolean>(),  Is.True);
+                Assert.That(regenDoc["certificate"]?["intermediates"]?.Value<Int32>(), Is.EqualTo(0));
+                Assert.That(regenFp, Is.Not.EqualTo(expectedRsaFingerprint));
+                Assert.That(regenFp, Is.Not.EqualTo(initialFingerprint));
+            });
+
+            var freshPem = await anon.GetStringAsync($"http://127.0.0.1:{tsaPort}/tsa/certificate.pem", CancellationToken);
+            using var freshCert = X509Certificate2.CreateFromPem(freshPem);
+            using (var selfSignedClient = new TSAClient(
+                                              $"http://127.0.0.1:{tsaPort}/tsa",
+                                              freshCert,
+                                              DNSClient: null))
+            {
+                var token = await selfSignedClient.GetTimestamp("self-signed-rotated"u8.ToArray(), CancellationToken: CancellationToken);
+                Assert.That(token.TstInfo.GenTime, Is.GreaterThan(now.AddMinutes(-5).UtcDateTime));
+            }
+
+        }
+
+        #endregion
+
     }
 
 }

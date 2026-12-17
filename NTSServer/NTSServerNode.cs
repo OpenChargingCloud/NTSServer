@@ -1584,31 +1584,40 @@ namespace cloud.charging.open.NTSServer
                                             )));
 
         /// <summary>
+        /// The public properties of a TSA signing certificate (never its private key).
+        /// </summary>
+        public static JObject TSACertificateJSON(TSASigningIdentity Signing)
+
+            => new (
+                   new JProperty("subject",        Signing.Subject),
+                   new JProperty("issuer",         Signing.Issuer),
+                   new JProperty("fingerprint",    Signing.Fingerprint),
+                   new JProperty("notAfter",       Signing.NotAfter.ToString("o")),
+                   new JProperty("source",         Signing.Source),
+                   new JProperty("selfSigned",     Signing.IsSelfSigned),
+                   new JProperty("intermediates",  Signing.Chain.Count),
+                   new JProperty("pem",            Signing.CertificatePEM)
+               );
+
+        /// <summary>
         /// The RFC 3161 Time Stamp Authority status for GET /api/v1/ntsServer.
         /// </summary>
         private JObject TSAStatusJSON()
         {
 
-            var tsa      = Settings.TSA;
-            var listen   = TimeServerSettings.TextOf(Settings.Listen);
-            var urlHost  = listen.Contains(':') ? $"[{listen}]" : listen;
-            var url      = tsa.Port is IPPort port
-                               ? $"{(tsa.TLS ? "https" : "http")}://{urlHost}:{port.ToUInt16()}{tsa.EffectivePath}"
-                               : null;
+            var tsa            = Settings.TSA;
+            var listen         = TimeServerSettings.TextOf(Settings.Listen);
+            var urlHost        = listen.Contains(':') ? $"[{listen}]" : listen;
+            var url            = tsa.Port is IPPort port
+                                     ? $"{(tsa.TLS ? "https" : "http")}://{urlHost}:{port.ToUInt16()}{tsa.EffectivePath}"
+                                     : null;
+            var certificateUrl = url is not null
+                                     ? $"{url.TrimEnd('/')}/certificate.pem"
+                                     : null;
 
-            JObject? certJson = null;
-            if (Host.TSAIdentity is TSASigningIdentity signing)
-            {
-                certJson = new JObject(
-                               new JProperty("subject",        signing.Subject),
-                               new JProperty("fingerprint",    signing.Fingerprint),
-                               new JProperty("notAfter",       signing.NotAfter.ToString("o")),
-                               new JProperty("source",         signing.Source),
-                               new JProperty("selfSigned",     signing.IsSelfSigned),
-                               new JProperty("intermediates",  signing.Chain.Count),
-                               new JProperty("pem",            signing.CertificatePEM)
-                           );
-            }
+            var certJson = Host.TSAIdentity is TSASigningIdentity signing
+                               ? TSACertificateJSON(signing)
+                               : null;
 
             return new JObject(
                        new JProperty("enabled",                 tsa.IsEnabled),
@@ -1617,6 +1626,7 @@ namespace cloud.charging.open.NTSServer
                        new JProperty("path",                    tsa.EffectivePath),
                        new JProperty("tls",                     tsa.TLS),
                        new JProperty("url",                     url),
+                       new JProperty("certificateUrl",          certificateUrl),
                        new JProperty("policy",                  tsa.EffectivePolicy),
                        new JProperty("acceptedPolicies",        new JArray(tsa.EffectiveAcceptedPolicies)),
                        new JProperty("acceptedHashAlgorithms",  new JArray(tsa.EffectiveAcceptedHashAlgorithms)),

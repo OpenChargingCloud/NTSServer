@@ -103,6 +103,13 @@ namespace cloud.charging.open.NTSServer
         public static readonly NodePort  TSAPort         = new ("Time Stamp Authority (RFC 3161)");
 
         /// <summary>
+        /// The media type used when serving the public TSA signing certificate chain in PEM.
+        /// </summary>
+        public static readonly HTTPContentType  PEMContentType  = HTTPContentType.TryParse("application/x-pem-file", out var pemContentType)
+                                                                      ? pemContentType
+                                                                      : HTTPContentType.Text.PLAIN;
+
+        /// <summary>
         /// The file the master keys of the cookies are kept in, beside the TLS identity.
         /// </summary>
         public const           String    MasterKeysFileName  = "masterKeys.json";
@@ -1063,51 +1070,7 @@ namespace cloud.charging.open.NTSServer
             {
                 try
                 {
-
-                    var signingIdentity = EnsureTSAIdentity();
-                    var accessList      = Settings.Access.ToAccessList();
-
-                    if (Settings.TSA.TLS && tsaTLSCertificate is null)
-                        tsaTLSCertificate = Identity.ToX509Certificate2();
-
-                    var authority = new TimeStampAuthority(
-                                        cert:                       signingIdentity.Info,
-                                        key:                        signingIdentity.PrivateKey,
-                                        policyOid:                  Settings.TSA.EffectivePolicy,
-                                        acceptedPolicyOids:         Settings.TSA.EffectiveAcceptedPolicies,
-                                        ordering:                   Settings.TSA.Ordering,
-                                        timeProvider:               Clock,
-                                        isTimeAvailable:            () => server is not null && Description is not null,
-                                        accuracyProvider:           ComputeTSAAccuracy,
-                                        acceptedHashAlgorithmOids:  Settings.TSA.AcceptedHashAlgorithmOids(),
-                                        certificateChain:           signingIdentity.Chain
-                                    );
-
-                    var madeTSA = new TSAHTTPServer(
-                                      Authority:                  authority,
-                                      IPAddress:                  Settings.Listen,
-                                      TCPPort:                    tsaPort,
-                                      Path:                       HTTPPath.Parse(Settings.TSA.EffectivePath),
-                                      ServerCertificateSelector:  Settings.TSA.TLS
-                                                                      ? (_, _) => tsaTLSCertificate!
-                                                                      : null,
-                                      MaxRequestBytes:            Settings.TSA.EffectiveMaxRequestBytes,
-                                      DNSClient:                  dnsClient,
-                                      AutoStart:                  false,
-                                      AccessCheck:                accessList.IsEveryone
-                                                                      ? null
-                                                                      : request => accessList.Allows(request.RemoteSocket.IPAddress.ToDotNet()),
-                                      OnAccessDenied:             _ => Interlocked.Increment(ref tsaRequestsDenied),
-                                      OnProcessed:                RecordTSAResponse,
-                                      OnError:                    ex => {
-                                                                      Interlocked.Increment(ref tsaErrors);
-                                                                      log.Warning($"RFC 3161 TSA request failed: {ex.Message}", "ntsserver", "tsa");
-                                                                  }
-                                  );
-
-                    await madeTSA.Start();
-                    tsaServer = madeTSA;
-
+                    await StartTSAListenerAsync(tsaPort);
                 }
                 catch (Exception e)
                 {
@@ -1205,18 +1168,7 @@ namespace cloud.charging.open.NTSServer
         private async Task ShutdownCurrent()
         {
 
-            if (tsaServer is TSAHTTPServer currentTSA)
-            {
-                tsaServer = null;
-                try
-                {
-                    await currentTSA.DisposeAsync();
-                }
-                catch (Exception e)
-                {
-                    log.Warning($"The RFC 3161 TSA server did not shut down cleanly: {e.Message}", "ntsserver", "tsa");
-                }
-            }
+            await StopTSAListenerAsync();
 
             if (sshServer is not null)
             {
@@ -1356,7 +1308,207 @@ namespace cloud.charging.open.NTSServer
 
         #endregion
 
+        #region ReplaceTSAIdentityAsync(Next, Persist) / RegenerateTSAIdentityAsync()
+
+        /// <summary>
+        /// Replace the co-located RFC 3161 TSA signing identity (leaf certificate,
+        /// private key, and any intermediate CA chain), persisting it to
+        /// <c>tsa-signing.pfx</c> when <paramref name="Persist"/> is true and
+        /// restarting only the TSA HTTP listener if it is currently serving.
+        /// </summary>
+        public async Task<TSASigningIdentity> ReplaceTSAIdentityAsync(TSASigningIdentity  Next,
+                                                                      Boolean             Persist = true)
+        {
+
+            ArgumentNullException.ThrowIfNull(Next);
+
+            await gate.WaitAsync();
+
+            try
+            {
+
+                TSASigningIdentity installed = Next;
+
+                if (Persist && tsaDirectory is not null)
+                {
+                    var savedPath = Next.SaveToPkcs12(tsaDirectory, warning => log.Warning(warning, "ntsserver", "tsa"));
+                    installed = Next.WithSource($"kept in '{savedPath}'");
+                    Next.Dispose();
+                }
+
+                var previous   = tsaIdentity;
+                var wasServing = tsaServer is not null && Settings.TSA.Port.HasValue;
+
+                if (wasServing)
+                    await StopTSAListenerAsync();
+
+                tsaIdentity = installed;
+
+                if (wasServing && Settings.TSA.Port is IPPort tsaPort)
+                    await StartTSAListenerAsync(tsaPort);
+
+                previous?.Dispose();
+
+                return installed;
+
+            }
+            finally
+            {
+                gate.Release();
+            }
+
+        }
+
+        /// <summary>
+        /// Generate a fresh self-signed ECDSA P-256 TSA signing certificate,
+        /// persisting it to <c>tsa-signing.pfx</c> and restarting only the TSA
+        /// HTTP listener if it is currently serving.
+        /// </summary>
+        public async Task<TSASigningIdentity> RegenerateTSAIdentityAsync()
+        {
+
+            await gate.WaitAsync();
+
+            try
+            {
+
+                var created = TSASigningIdentity.CreateSelfSigned(
+                                  tsaDirectory,
+                                  Settings.Hostname,
+                                  Clock,
+                                  warning => log.Warning(warning, "ntsserver", "tsa"));
+
+                var previous   = tsaIdentity;
+                var wasServing = tsaServer is not null && Settings.TSA.Port.HasValue;
+
+                if (wasServing)
+                    await StopTSAListenerAsync();
+
+                tsaIdentity = created;
+
+                if (wasServing && Settings.TSA.Port is IPPort tsaPort)
+                    await StartTSAListenerAsync(tsaPort);
+
+                previous?.Dispose();
+
+                return created;
+
+            }
+            finally
+            {
+                gate.Release();
+            }
+
+        }
+
+        #endregion
+
         #region (private) TSA helpers
+
+        private async Task StartTSAListenerAsync(IPPort TSAPort)
+        {
+
+            var signingIdentity = EnsureTSAIdentity();
+            var accessList      = Settings.Access.ToAccessList();
+
+            if (Settings.TSA.TLS && tsaTLSCertificate is null)
+                tsaTLSCertificate = Identity.ToX509Certificate2();
+
+            Func<HTTPRequest, Boolean>? accessCheck = accessList.IsEveryone
+                                                          ? null
+                                                          : request => accessList.Allows(request.RemoteSocket.IPAddress.ToDotNet());
+
+            var authority = new TimeStampAuthority(
+                                cert:                       signingIdentity.Info,
+                                key:                        signingIdentity.PrivateKey,
+                                policyOid:                  Settings.TSA.EffectivePolicy,
+                                acceptedPolicyOids:         Settings.TSA.EffectiveAcceptedPolicies,
+                                ordering:                   Settings.TSA.Ordering,
+                                timeProvider:               Clock,
+                                isTimeAvailable:            () => server is not null && Description is not null,
+                                accuracyProvider:           ComputeTSAAccuracy,
+                                acceptedHashAlgorithmOids:  Settings.TSA.AcceptedHashAlgorithmOids(),
+                                certificateChain:           signingIdentity.Chain
+                            );
+
+            var tsaPathText = Settings.TSA.EffectivePath;
+            var madeTSA     = new TSAHTTPServer(
+                                  Authority:                  authority,
+                                  IPAddress:                  Settings.Listen,
+                                  TCPPort:                    TSAPort,
+                                  Path:                       HTTPPath.Parse(tsaPathText),
+                                  ServerCertificateSelector:  Settings.TSA.TLS
+                                                                  ? (_, _) => tsaTLSCertificate!
+                                                                  : null,
+                                  MaxRequestBytes:            Settings.TSA.EffectiveMaxRequestBytes,
+                                  DNSClient:                  dnsClient,
+                                  AutoStart:                  false,
+                                  AccessCheck:                accessCheck,
+                                  OnAccessDenied:             _ => Interlocked.Increment(ref tsaRequestsDenied),
+                                  OnProcessed:                RecordTSAResponse,
+                                  OnError:                    ex => {
+                                                                  Interlocked.Increment(ref tsaErrors);
+                                                                  log.Warning($"RFC 3161 TSA request failed: {ex.Message}", "ntsserver", "tsa");
+                                                              }
+                              );
+
+            // Serve the public TSA signing certificate chain (never the private key)
+            // at <tsaPath>/certificate.pem under the exact same access list so clients
+            // and tools such as 'openssl ts -verify' can fetch the trust anchor directly.
+            var certPathText = tsaPathText.TrimEnd('/') + "/certificate.pem";
+            var pemBytes     = System.Text.Encoding.UTF8.GetBytes(signingIdentity.CertificatePEM);
+
+            madeTSA.HTTPServer.AddMethodCallback(
+                HTTPHostname.Any,
+                HTTPMethod.GET,
+                HTTPPath.Parse(certPathText),
+                HTTPDelegate: request => {
+
+                    if (accessCheck is not null && !accessCheck(request))
+                    {
+                        Interlocked.Increment(ref tsaRequestsDenied);
+                        return Task.FromResult(
+                            new HTTPResponse.Builder(request) {
+                                HTTPStatusCode  = HTTPStatusCode.Forbidden,
+                                ContentType     = HTTPContentType.Text.PLAIN,
+                                Content         = "Access denied.".ToUTF8Bytes(),
+                                Connection      = ConnectionType.Close
+                            }.AsImmutable
+                        );
+                    }
+
+                    return Task.FromResult(
+                        new HTTPResponse.Builder(request) {
+                            HTTPStatusCode  = HTTPStatusCode.OK,
+                            ContentType     = PEMContentType,
+                            Content         = pemBytes,
+                            CacheControl    = "no-store"
+                        }.Set("Content-Disposition", "attachment; filename=\"tsa-signing.pem\"").AsImmutable
+                    );
+
+                }
+            );
+
+            await madeTSA.Start();
+            tsaServer = madeTSA;
+
+        }
+
+        private async Task StopTSAListenerAsync()
+        {
+            if (tsaServer is TSAHTTPServer currentTSA)
+            {
+                tsaServer = null;
+                try
+                {
+                    await currentTSA.DisposeAsync();
+                }
+                catch (Exception e)
+                {
+                    log.Warning($"The RFC 3161 TSA server did not shut down cleanly: {e.Message}", "ntsserver", "tsa");
+                }
+            }
+        }
 
         private TSASigningIdentity EnsureTSAIdentity()
             => tsaIdentity ??= TSASigningIdentity.LoadOrCreate(

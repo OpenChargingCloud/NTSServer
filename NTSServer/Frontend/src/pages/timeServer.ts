@@ -9,6 +9,7 @@ import { toURL } from '@node/basePath';
 import type { Page } from '@node/router';
 import { mayButNot, reloadButton, shell } from '@node/shell';
 import { errorMessage, formatNumber, formatSince, formatTimestamp, humanizeKey, whileSaving } from '@node/ui';
+import { anyFormTypedSinceDrawn, unsaved } from '@node/unsaved';
 import { html, nothing, render, type TemplateResult } from '@node/view';
 
 /**
@@ -50,6 +51,10 @@ export const timeServerPage: Page = {
         let rotateFailed: string | null = null;
         let signed: string | null = null;
         let signFailed: string | null = null;
+        let tsaCertNote: string | null = null;
+        let tsaCertFailed: string | null = null;
+        let uploadedPkcs12Base64: string | null = null;
+        let uploadedPkcs12Name: string | null = null;
 
 
         function draw(): void {
@@ -331,8 +336,9 @@ export const timeServerPage: Page = {
         /** Co-located RFC 3161 Time Stamp Authority (Urdr): endpoint, policy and signing certificate. */
         function tsaCard(Status: TimeServerStatus): TemplateResult {
 
-            const tsa  = Status.tsa!;
-            const cert = tsa.certificate;
+            const tsa        = Status.tsa!;
+            const cert       = tsa.certificate;
+            const notAllowed = mayButNot('read the time server', 'change it');
 
             return html`
                 <section class="card" id="tsa-status">
@@ -349,6 +355,7 @@ export const timeServerPage: Page = {
                         ${tsa.enabled
                               ? html`
                                   ${kv('Endpoint',   html`<code>${tsa.url ?? ''}</code> (${tsa.tls ? 'HTTPS / TLS' : 'HTTP'})`)}
+                                  ${tsa.certificateUrl ? kv('Trust anchor', html`<code>${tsa.certificateUrl}</code>`) : nothing}
                                   ${kv('Policy',     html`<code>${tsa.policy}</code>${tsa.acceptedPolicies.length > 0 ? html` (+ ${tsa.acceptedPolicies.join(', ')})` : nothing}`)}
                                   ${kv('Hashes',     tsa.acceptedHashAlgorithms.join(', '))}
                                   ${kv('Ordering',   tsa.ordering ? 'yes (strictly increasing genTime)' : 'no')}
@@ -359,6 +366,7 @@ export const timeServerPage: Page = {
                               `}
                         ${cert !== null ? html`
                             ${kv('Signing cert',  cert.subject)}
+                            ${cert.issuer && !cert.selfSigned ? kv('Issuer', cert.issuer) : nothing}
                             ${kv('Valid until',   formatTimestamp(cert.notAfter))}
                             ${cert.intermediates > 0 ? kv('Intermediates', `${cert.intermediates} CA certificate(s)`) : nothing}
                             ${kv('SHA-256',       html`<code id="tsa-fingerprint">${cert.fingerprint}</code>`)}
@@ -372,8 +380,64 @@ export const timeServerPage: Page = {
                         <div class="form-actions">
                             <button type="button" class="btn small" id="copy-tsa-pem" @click=${(event: Event) => void copy(cert.pem, event.currentTarget as HTMLElement)}>Copy</button>
                             <button type="button" class="btn small" id="download-tsa-pem" @click=${() => download('tsa-signing.pem', cert.pem)}>Download</button>
+                            <a class="btn small" id="download-tsa-pem-api" href="${toURL('/api/v1/ntsServer/tsa/certificate.pem')}" download="tsa-signing.pem">PEM URL</a>
                         </div>
                     ` : nothing}
+
+                    <details id="tsa-replace-details">
+                        <summary>Replace TSA signing certificate</summary>
+
+                        <p class="hint">
+                            Install a CA-issued TSA signing certificate (leaf + optional intermediate CA chain) with the
+                            critical <code>id-kp-timeStamping</code> Extended Key Usage (RFC 3161 § 2.3). Stored in
+                            <code>ntsServer/tsa-signing.pfx</code> and activated live without restarting NTP or NTS-KE.
+                        </p>
+
+                        <form id="tsa-cert-form" class="form-stack" @submit=${onInstallTSACertificate}>
+                            <label>Load PEM or PKCS#12 (.pfx / .p12) file
+                                <input type="file" id="tsa-cert-file" accept=".pem,.crt,.cer,.pfx,.p12"
+                                       ?disabled=${!mayRotate}
+                                       @change=${onPickTSACertificateFile} />
+                                ${uploadedPkcs12Name !== null
+                                      ? html`<span class="hint" id="tsa-pkcs12-picked">PKCS#12 bundle loaded: <code>${uploadedPkcs12Name}</code></span>`
+                                      : nothing}
+                            </label>
+
+                            <label>Certificate chain PEM (leaf + intermediates; may include private key)
+                                <textarea id="tsa-cert-pem" name="pem" rows="4" spellcheck="false"
+                                          placeholder="-----BEGIN CERTIFICATE-----&#10;..."
+                                          ?disabled=${!mayRotate}></textarea>
+                            </label>
+
+                            <label>Private key PEM (optional when already included above or uploading PKCS#12)
+                                <textarea id="tsa-cert-key" name="privateKey" rows="3" spellcheck="false"
+                                          placeholder="-----BEGIN PRIVATE KEY-----&#10;..."
+                                          ?disabled=${!mayRotate}></textarea>
+                            </label>
+
+                            <label>PKCS#12 password (optional, for .pfx / .p12 bundles)
+                                <input type="password" id="tsa-cert-password" name="password" autocomplete="off"
+                                       ?disabled=${!mayRotate} />
+                            </label>
+
+                            <div class="form-actions">
+                                <button type="submit" class="btn primary" id="tsa-install-cert" ?disabled=${!mayRotate}
+                                        title=${mayRotate ? 'Validate, persist, and activate this TSA signing certificate live' : notAllowed}>
+                                    Install certificate
+                                </button>
+                                <button type="button" class="btn danger" id="tsa-regenerate-self-signed" ?disabled=${!mayRotate}
+                                        title=${mayRotate ? 'Generate a fresh self-signed ECDSA P-256 TSA certificate' : notAllowed}
+                                        @click=${() => void regenerateTSACertificate()}>
+                                    New self-signed
+                                </button>
+                            </div>
+                        </form>
+                    </details>
+
+                    <div class="form-actions">
+                        <span id="tsa-cert-note"  class="form-notice" role="status"></span>
+                        <span id="tsa-cert-error" class="form-error"  role="alert"></span>
+                    </div>
 
                 </section>
             `;
@@ -669,15 +733,128 @@ export const timeServerPage: Page = {
         }
 
 
-        /** What asking the upstream servers, a new master key and a signing key came to, each in its two lines. */
+        /** Load a selected PEM or PKCS#12 file for TSA signing certificate replacement. */
+        async function onPickTSACertificateFile(Event: Event): Promise<void> {
+
+            const input = Event.currentTarget as HTMLInputElement;
+            const file  = input.files?.[0];
+            if (file === undefined)
+                return;
+
+            tsaCertNote   = null;
+            tsaCertFailed = null;
+
+            const bytes  = new Uint8Array(await file.arrayBuffer());
+            const text   = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+            const isPem  = text.includes('-----BEGIN ');
+
+            if (isPem)
+            {
+                uploadedPkcs12Base64 = null;
+                uploadedPkcs12Name   = null;
+                const pemArea = content.querySelector<HTMLTextAreaElement>('#tsa-cert-pem');
+                if (pemArea !== null)
+                    pemArea.value = text;
+            }
+            else
+            {
+                let binary = '';
+                for (let i = 0; i < bytes.length; i++)
+                    binary += String.fromCharCode(bytes[i]!);
+                uploadedPkcs12Base64 = btoa(binary);
+                uploadedPkcs12Name   = file.name;
+            }
+
+            draw();
+            say();
+
+        }
+
+        /** Install an uploaded PEM or PKCS#12 TSA signing certificate live. */
+        async function onInstallTSACertificate(Event: SubmitEvent): Promise<void> {
+
+            Event.preventDefault();
+
+            const form       = Event.currentTarget as HTMLFormElement;
+            const data       = new FormData(form);
+            const pem        = String(data.get('pem') ?? '').trim();
+            const privateKey = String(data.get('privateKey') ?? '').trim();
+            const password   = String(data.get('password') ?? '');
+
+            tsaCertNote   = null;
+            tsaCertFailed = null;
+            say();
+
+            const payload = pem.length > 0
+                                ? { pem, ...(privateKey.length > 0 ? { privateKey } : {}) }
+                                : uploadedPkcs12Base64 !== null
+                                      ? { pkcs12: uploadedPkcs12Base64, ...(password.length > 0 ? { password } : {}) }
+                                      : null;
+
+            if (payload === null)
+            {
+                tsaCertFailed = 'Paste a PEM certificate chain or choose a .pem / .pfx / .p12 file first.';
+                say();
+                return;
+            }
+
+            try
+            {
+                const updated = await whileSaving(content, content.querySelector<HTMLElement>('#tsa-cert-note'), () => api.ntsServer.setTSACertificate(payload));
+                uploadedPkcs12Base64 = null;
+                uploadedPkcs12Name   = null;
+                form.reset();
+                tsaCertNote = `Installed TSA signing certificate ${updated.certificate.subject} (SHA-256 ${updated.certificate.fingerprint}).`;
+                await load();
+            }
+            catch (problem)
+            {
+                tsaCertFailed = errorMessage(problem);
+            }
+
+            say();
+
+        }
+
+        /** Generate and activate a fresh self-signed ECDSA P-256 TSA signing certificate. */
+        async function regenerateTSACertificate(): Promise<void> {
+
+            if (!confirm('Generate a new self-signed TSA signing certificate? Clients pinning the previous TSA certificate will need the new one.'))
+                return;
+
+            tsaCertNote   = null;
+            tsaCertFailed = null;
+            say();
+
+            try
+            {
+                const updated = await whileSaving(content, content.querySelector<HTMLElement>('#tsa-cert-note'), () => api.ntsServer.regenerateTSACertificate());
+                uploadedPkcs12Base64 = null;
+                uploadedPkcs12Name   = null;
+                tsaCertNote = `Generated a new self-signed TSA signing certificate (SHA-256 ${updated.certificate.fingerprint}).`;
+                await load();
+            }
+            catch (problem)
+            {
+                tsaCertFailed = errorMessage(problem);
+            }
+
+            say();
+
+        }
+
+
+        /** What asking the upstream servers, a new master key, a signing key and TSA cert changes came to, each in its two lines. */
         function say(): void {
 
-            const lines: [ string, string | null ][] = [ [ '#ask-note',    asked        ],
-                                                         [ '#ask-error',   askFailed    ],
-                                                         [ '#rotate-note', rotated      ],
-                                                         [ '#rotate-error', rotateFailed ],
-                                                         [ '#signing-note',  signed       ],
-                                                         [ '#signing-error', signFailed   ] ];
+            const lines: [ string, string | null ][] = [ [ '#ask-note',      asked         ],
+                                                         [ '#ask-error',     askFailed     ],
+                                                         [ '#rotate-note',   rotated       ],
+                                                         [ '#rotate-error',  rotateFailed  ],
+                                                         [ '#signing-note',  signed        ],
+                                                         [ '#signing-error', signFailed    ],
+                                                         [ '#tsa-cert-note',  tsaCertNote   ],
+                                                         [ '#tsa-cert-error', tsaCertFailed ] ];
 
             for (const [ selector, text ] of lines)
             {
@@ -734,9 +911,11 @@ export const timeServerPage: Page = {
 
         }
 
+        const release = unsaved.heldBy(() => anyFormTypedSinceDrawn(content));
+
         void load();
 
-        return () => { cancelled = true; };
+        return () => { cancelled = true; release(); };
 
     }
 

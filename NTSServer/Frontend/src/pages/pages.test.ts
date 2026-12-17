@@ -11,5 +11,5 @@ import { everyPageIn } from '@node/../test/pages.ts';
 
 
 everyPageIn(new URL('./', import.meta.url), {
-    withForms: [ 'ntsClients.ts', 'timeServerSettings.ts' ]
+    withForms: [ 'ntsClients.ts', 'timeServer.ts', 'timeServerSettings.ts' ]
 });

@@ -518,6 +518,129 @@ describe('the keys the responses are signed with', () => {
 });
 
 
+describe('the RFC 3161 Time Stamp Authority certificate card', () => {
+
+    function withTSA(Certificate: Record<string, unknown>): Record<string, unknown> {
+        return {
+            ...status(false),
+            tsa: {
+                enabled:                true,
+                served:                 true,
+                port:                   8318,
+                path:                   '/tsa',
+                tls:                    false,
+                url:                    'http://0.0.0.0:8318/tsa',
+                certificateUrl:         'http://0.0.0.0:8318/tsa/certificate.pem',
+                policy:                 '1.3.6.1.4.1.99999.1.1',
+                acceptedPolicies:       [],
+                acceptedHashAlgorithms: [ 'SHA256', 'SHA384', 'SHA512' ],
+                ordering:               true,
+                accuracyMs:             null,
+                maxRequestBytes:        16384,
+                certificate:            Certificate
+            }
+        };
+    }
+
+    const firstTSACert = {
+        subject:       'CN=time.lan TSA, O=OpenChargingCloud',
+        issuer:        'CN=time.lan TSA, O=OpenChargingCloud',
+        fingerprint:   '11223344',
+        notAfter:      '2031-11-09T12:00:00Z',
+        source:        'self-signed, kept in ntsServer/tsa-signing.pfx',
+        selfSigned:    true,
+        intermediates: 0,
+        pem
+    };
+
+    it('shows the trust anchor URL, PEM download link, installs a CA-issued PEM chain and regenerates self-signed', async () => {
+
+        let activeCert: Record<string, unknown> = firstTSACert;
+
+        const root = await open(
+            timeServerPage,
+            '/ntsServer',
+            [ 'timeserver:read', 'timeserver:edit' ],
+            ({ method, path }) => {
+                if (method === 'GET' && path === '/ntsServer')
+                    return withTSA(activeCert);
+                if (method === 'PUT' && path === '/ntsServer/tsa/certificate') {
+                    activeCert = {
+                        subject:       'CN=CPO Legal TSA, O=OpenChargingCloud',
+                        issuer:        'CN=CPO Intermediate CA, O=OpenChargingCloud',
+                        fingerprint:   'AABBCCDD',
+                        notAfter:      '2029-11-09T12:00:00Z',
+                        source:        'kept in ntsServer/tsa-signing.pfx',
+                        selfSigned:    false,
+                        intermediates: 1,
+                        pem
+                    };
+                    return { certificate: activeCert };
+                }
+                if (method === 'POST' && path === '/ntsServer/tsa/certificate/self-signed') {
+                    activeCert = {
+                        ...firstTSACert,
+                        fingerprint: 'EEFF0011'
+                    };
+                    return { certificate: activeCert };
+                }
+                return undefined;
+            },
+            root => root.querySelector('#tsa-status') !== null
+        );
+
+        assert.match(root.querySelector('#tsa-status')!.textContent!, /http:\/\/0\.0\.0\.0:8318\/tsa\/certificate\.pem/);
+        assert.match(root.querySelector<HTMLAnchorElement>('#download-tsa-pem-api')!.getAttribute('href')!, /\/api\/v1\/ntsServer\/tsa\/certificate\.pem$/);
+
+        const pemInput = root.querySelector<HTMLTextAreaElement>('#tsa-cert-pem')!;
+        const keyInput = root.querySelector<HTMLTextAreaElement>('#tsa-cert-key')!;
+        pemInput.value = '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----';
+        keyInput.value = '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----';
+
+        root.querySelector<HTMLFormElement>('#tsa-cert-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+        await until(() => /Installed TSA signing certificate .*AABBCCDD/.test(root.querySelector('#tsa-cert-note')!.textContent!),
+                    'the installed TSA certificate was not reported');
+
+        const putCall = asked.find(one => one.method === 'PUT' && one.path === '/ntsServer/tsa/certificate');
+        assert.deepEqual(putCall?.body, {
+            pem:        '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----',
+            privateKey: '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----'
+        });
+        assert.equal(root.querySelector('#tsa-fingerprint')!.textContent, 'AABBCCDD');
+        assert.match(root.querySelector('#tsa-status')!.textContent!, /CPO Intermediate CA/);
+
+        root.querySelector<HTMLButtonElement>('#tsa-regenerate-self-signed')!.click();
+
+        await until(() => /Generated a new self-signed TSA signing certificate \(SHA-256 EEFF0011\)/.test(root.querySelector('#tsa-cert-note')!.textContent!),
+                    'the regenerated self-signed TSA certificate was not reported');
+
+        assert.ok(said.some(text => /Generate a new self-signed TSA signing certificate\?/.test(text)));
+        assert.equal(root.querySelector('#tsa-fingerprint')!.textContent, 'EEFF0011');
+
+    });
+
+    it('greys out TSA certificate replacement controls for read-only users', async () => {
+
+        const root = await open(
+            timeServerPage,
+            '/ntsServer',
+            [ 'timeserver:read' ],
+            ({ method, path }) => method === 'GET' && path === '/ntsServer' ? withTSA(firstTSACert) : undefined,
+            root => root.querySelector('#tsa-status') !== null
+        );
+
+        for (const button of root.querySelectorAll<HTMLButtonElement>('#tsa-install-cert, #tsa-regenerate-self-signed'))
+        {
+            assert.equal(button.disabled, true, `${button.id} can be pressed`);
+            assert.match(button.title, /may read the time server but not change it/);
+        }
+
+    });
+
+});
+
+
 describe('the words of the time server page', () => {
 
     it('says each leap indicator', () => {

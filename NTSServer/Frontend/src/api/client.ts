@@ -218,12 +218,26 @@ export interface SigningKeyRetired {
 /** The TSA signing certificate (critical id-kp-timeStamping EKU) shown on /ntsServer. */
 export interface TSACertificate {
     subject:        string;
+    issuer?:        string;
     fingerprint:    string;
     notAfter:       string;
     source:         string;
     selfSigned:     boolean;
     intermediates:  number;
     pem:            string;
+}
+
+/** Upload payload for PUT /ntsServer/tsa/certificate: either PEM chain (+ optional separate private key) or base64 PKCS#12 (+ optional password). */
+export interface TSACertificateUpload {
+    pem?:         string;
+    privateKey?:  string;
+    pkcs12?:      string;
+    password?:    string;
+}
+
+/** What installing or regenerating a TSA signing certificate answers. */
+export interface TSACertificateUpdated {
+    certificate:  TSACertificate;
 }
 
 /** RFC 3161 Time Stamp Authority status: part of GET /ntsServer. */
@@ -234,6 +248,7 @@ export interface TSAStatus {
     path:                    string;
     tls:                     boolean;
     url:                     string | null;
+    certificateUrl?:         string | null;
     policy:                  string;
     acceptedPolicies:        string[];
     acceptedHashAlgorithms:  string[];
@@ -477,7 +492,9 @@ export const api = {
         setSSH:    (change: SSHChange)  => request<KeyExchangeOverSSH> ('PUT',  '/ntsServer/ssh', change),
         rotateMasterKey: (forget: boolean) => request<MasterKeyRotation>('POST', '/ntsServer/masterKeys/rotate', { forget }),
         newSigningKey:    (atOnce: boolean) => request<SigningKeyMade>   ('POST', '/ntsServer/signingKeys', { atOnce }),
-        retireSigningKey: (id: number)      => request<SigningKeyRetired>('POST', '/ntsServer/signingKeys/retire', { id })
+        retireSigningKey: (id: number)      => request<SigningKeyRetired>('POST', '/ntsServer/signingKeys/retire', { id }),
+        setTSACertificate:        (upload: TSACertificateUpload) => request<TSACertificateUpdated>('PUT',  '/ntsServer/tsa/certificate', upload),
+        regenerateTSACertificate: ()                             => request<TSACertificateUpdated>('POST', '/ntsServer/tsa/certificate/self-signed')
     }
 
 };

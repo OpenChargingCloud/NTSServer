@@ -45,6 +45,9 @@ namespace cloud.charging.open.NTSServer
     ///   <item>POST /api/v1/ntsServer/masterKeys/rotate - { "forget" }: seal the cookies with a new master key from now on, and forget the earlier ones at once where asked.</item>
     ///   <item>POST /api/v1/ntsServer/signingKeys        - { "atOnce" }: a new key to sign the responses with, beginning a day from now or at once.</item>
     ///   <item>POST /api/v1/ntsServer/signingKeys/retire - { "id" }: the signing key signs nothing from now on.</item>
+    ///   <item>GET  /api/v1/ntsServer/tsa/certificate.pem         - download the public TSA signing certificate chain in PEM (never the private key).</item>
+    ///   <item>PUT  /api/v1/ntsServer/tsa/certificate             - install a CA-issued or custom TSA signing certificate (PEM chain + key or PKCS#12 bundle), live without restarting NTP/NTS-KE.</item>
+    ///   <item>POST /api/v1/ntsServer/tsa/certificate/self-signed - generate and activate a fresh self-signed ECDSA P-256 TSA signing certificate.</item>
     /// </list>
     /// </remarks>
     public class NTSServerHTTPAPI : NodeHTTPAPI
@@ -93,6 +96,9 @@ namespace cloud.charging.open.NTSServer
             AddHandler(root + "/masterKeys/rotate", PostRotateMasterKey, HTTPMethod.POST);
             AddHandler(root + "/signingKeys",        PostNewSigningKey,    HTTPMethod.POST);
             AddHandler(root + "/signingKeys/retire", PostRetireSigningKey, HTTPMethod.POST);
+            AddHandler(root + "/tsa/certificate.pem",         GetTSACertificatePEM,          HTTPMethod.GET);
+            AddHandler(root + "/tsa/certificate",             PutTSACertificate,             HTTPMethod.PUT);
+            AddHandler(root + "/tsa/certificate/self-signed", PostSelfSignedTSACertificate,  HTTPMethod.POST);
 
         }
 
@@ -436,6 +442,170 @@ namespace cloud.charging.open.NTSServer
                                                                 new JProperty("retired",      NTSServer.SigningKeyJSON(retired)),
                                                                 new JProperty("signingKeys",  NTSServer.SigningKeysJSON())
                                                             ));
+
+        }
+
+        #endregion
+
+        #region (private) GetTSACertificatePEM(Request)
+
+        /// <summary>
+        /// Download the public RFC 3161 TSA signing certificate (and any
+        /// intermediate CA certificates) in PEM — never the private key.
+        /// </summary>
+        private Task<HTTPResponse> GetTSACertificatePEM(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Read(NTSServerAccess.TimeServer), false, out _, out var refused))
+                return Task.FromResult(refused);
+
+            if (NTSServer.Host.TSAIdentity is not TSASigningIdentity signing)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.NotFound, "No RFC 3161 TSA signing certificate is loaded yet."));
+
+            return Task.FromResult(
+                new HTTPResponse.Builder(Request) {
+                    HTTPStatusCode  = HTTPStatusCode.OK,
+                    ContentType     = TimeServerHost.PEMContentType,
+                    Content         = System.Text.Encoding.UTF8.GetBytes(signing.CertificatePEM),
+                    CacheControl    = "no-store"
+                }.Set("Content-Disposition", "attachment; filename=\"tsa-signing.pem\"").
+                  WithCommonSecurityHeaders(Node.CommonSecurityHeaders).
+                  AsImmutable
+            );
+
+        }
+
+        #endregion
+
+        #region (private) PutTSACertificate(Request)
+
+        /// <summary>
+        /// Install a CA-issued or custom RFC 3161 TSA signing certificate
+        /// (either PEM certificate chain + optional separate privateKey, or a
+        /// base64-encoded PKCS#12 bundle + optional password), persisted to
+        /// <c>ntsServer/tsa-signing.pfx</c> and activated live.
+        /// </summary>
+        private async Task<HTTPResponse> PutTSACertificate(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(NTSServerAccess.TimeServer), true, out var user, out var refused))
+                return refused;
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return badRequest;
+
+            foreach (var property in json.Properties())
+            {
+                if (property.Name is not ("pem" or "privateKey" or "pkcs12" or "password"))
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, $"'{property.Name}' is not a known TSA certificate field.");
+            }
+
+            var hasPem    = json["pem"]    is JToken pemToken    && pemToken.Type    != JTokenType.Null;
+            var hasPkcs12 = json["pkcs12"] is JToken pkcs12Token && pkcs12Token.Type != JTokenType.Null;
+
+            if (hasPem && hasPkcs12)
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, "Give either \"pem\" or \"pkcs12\", not both.");
+
+            if (!hasPem && !hasPkcs12)
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, "Give \"pem\" (certificate chain + private key) or \"pkcs12\" (base64 PKCS#12 bundle).");
+
+            TSASigningIdentity? parsed = null;
+            String?             error  = null;
+
+            if (hasPem)
+            {
+                if (json["pem"]!.Type != JTokenType.String)
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"pem\" must be a PEM string.");
+
+                String? privateKey = null;
+                if (json["privateKey"] is JToken keyToken && keyToken.Type != JTokenType.Null)
+                {
+                    if (keyToken.Type != JTokenType.String)
+                        return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"privateKey\" must be a PEM string.");
+                    privateKey = keyToken.Value<String>();
+                }
+
+                if (!TSASigningIdentity.TryFromPem(json["pem"]!.Value<String>()!, privateKey, $"uploaded by '{user.Id}'", out parsed, out error))
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, error);
+            }
+            else
+            {
+                if (json["pkcs12"]!.Type != JTokenType.String)
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"pkcs12\" must be a base64 string.");
+
+                String? password = null;
+                if (json["password"] is JToken pwdToken && pwdToken.Type != JTokenType.Null)
+                {
+                    if (pwdToken.Type != JTokenType.String)
+                        return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"password\" must be a string.");
+                    password = pwdToken.Value<String>();
+                }
+
+                Byte[] pfxBytes;
+                try
+                {
+                    pfxBytes = Convert.FromBase64String(json["pkcs12"]!.Value<String>()!.Trim());
+                }
+                catch (FormatException)
+                {
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"pkcs12\" is not valid base64.");
+                }
+
+                if (!TSASigningIdentity.TryFromPkcs12(pfxBytes, password, $"uploaded by '{user.Id}'", out parsed, out error))
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest, error);
+            }
+
+            try
+            {
+                var installed = await NTSServer.Host.ReplaceTSAIdentityAsync(parsed!, Persist: true);
+
+                Log.Notice($"'{user.Id}' installed a new RFC 3161 TSA signing certificate: {installed.Subject} (issuer {installed.Issuer}), " +
+                           $"valid until {installed.NotAfter:yyyy-MM-dd}, SHA-256 {installed.Fingerprint}" +
+                           (installed.Chain.Count > 0 ? $", with {installed.Chain.Count} intermediate certificate(s)" : "") + ".",
+                           "ntsserver", "tsa", "security");
+
+                return JSONResponse(Request, HTTPStatusCode.OK, new JObject(
+                                                                    new JProperty("certificate", NTSServerNode.TSACertificateJSON(installed))
+                                                                ));
+            }
+            catch (Exception e)
+            {
+                parsed?.Dispose();
+                return ErrorJSON(Request, HTTPStatusCode.InternalServerError, $"The TSA signing certificate could not be installed: {e.Message}");
+            }
+
+        }
+
+        #endregion
+
+        #region (private) PostSelfSignedTSACertificate(Request)
+
+        /// <summary>
+        /// Generate and activate a fresh self-signed ECDSA P-256 RFC 3161 TSA
+        /// signing certificate, persisted to <c>ntsServer/tsa-signing.pfx</c>.
+        /// </summary>
+        private async Task<HTTPResponse> PostSelfSignedTSACertificate(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(NTSServerAccess.TimeServer), true, out var user, out var refused))
+                return refused;
+
+            try
+            {
+                var created = await NTSServer.Host.RegenerateTSAIdentityAsync();
+
+                Log.Notice($"'{user.Id}' generated a new self-signed RFC 3161 TSA signing certificate: {created.Subject}, " +
+                           $"valid until {created.NotAfter:yyyy-MM-dd}, SHA-256 {created.Fingerprint}.",
+                           "ntsserver", "tsa", "security");
+
+                return JSONResponse(Request, HTTPStatusCode.OK, new JObject(
+                                                                    new JProperty("certificate", NTSServerNode.TSACertificateJSON(created))
+                                                                ));
+            }
+            catch (Exception e)
+            {
+                return ErrorJSON(Request, HTTPStatusCode.InternalServerError, $"A new self-signed TSA signing certificate could not be created: {e.Message}");
+            }
 
         }
 
