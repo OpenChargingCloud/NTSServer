@@ -849,7 +849,10 @@ namespace cloud.charging.open.NTSServer.Tests
                            SSH: new cloud.charging.open.protocols.WWCP.Node.SecureShell.SSHSettings(Enabled: false)
                        );
 
-            Assert.That(node.SSHPort,                  Is.Null, "admin SSH should be off");
+            // Not by its SSHPort: that is the web interface's plus 20000 also while SSH is off, and null
+            // only where the sum is no port - which it was wherever the web interface got one above 45535.
+            Assert.That(node.SSHEnabled,               Is.False, "admin SSH should be off");
+            Assert.That(node.SSHURL,                   Is.Null,  "admin SSH should be off");
             Assert.That(node.Host.IsServingNTSSSH,     Is.True);
             Assert.That(node.NTSSSHPort.ToUInt16(),    Is.GreaterThan(0));
             Assert.That(node.NTSSSHHostKey,            Does.StartWith("ssh-ed25519 SHA256:"));
