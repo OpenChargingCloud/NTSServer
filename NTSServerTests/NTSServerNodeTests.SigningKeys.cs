@@ -156,7 +156,7 @@ namespace cloud.charging.open.NTSServer.Tests
 
             Assert.That(unsigned.SignatureVerification,  Is.EqualTo(NTSSignatureVerification.NotRequested));
 
-            Assert.That(node.Host.Metrics.NTPSignedResponsesSent, Is.EqualTo(1));
+            Assert.That(await WithinASecond(() => node.Host.Metrics.NTPSignedResponsesSent == 1), Is.True);
 
         }
 

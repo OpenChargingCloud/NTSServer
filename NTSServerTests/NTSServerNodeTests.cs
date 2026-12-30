@@ -248,8 +248,8 @@ namespace cloud.charging.open.NTSServer.Tests
             Assert.That(query.Response.LI,            Is.EqualTo(0));
             Assert.That(query.Response.ClockOffset!.Value.Duration(), Is.LessThan(TimeSpan.FromMilliseconds(250)));
 
-            Assert.That(node.Host.Metrics.NTSKEResponsesSent, Is.GreaterThanOrEqualTo(1));
-            Assert.That(node.Host.Metrics.NTPResponsesSent,   Is.GreaterThanOrEqualTo(1));
+            Assert.That(await WithinASecond(() => node.Host.Metrics.NTSKEResponsesSent >= 1), Is.True);
+            Assert.That(await WithinASecond(() => node.Host.Metrics.NTPResponsesSent   >= 1), Is.True);
 
         }
 

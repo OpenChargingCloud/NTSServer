@@ -341,8 +341,8 @@ namespace cloud.charging.open.NTSServer.Tests
 
             Assert.That(query.Success, Is.True, query.ErrorMessage);
             Assert.That(node.Host.Metrics.NTPv5RequestsReceived,           Is.GreaterThanOrEqualTo(1));
-            Assert.That(node.Host.Metrics.NTPv5ResponsesSent,              Is.GreaterThanOrEqualTo(1));
-            Assert.That(node.Host.Metrics.NTPv5AuthenticatedResponsesSent, Is.GreaterThanOrEqualTo(1));
+            Assert.That(await WithinASecond(() => node.Host.Metrics.NTPv5ResponsesSent              >= 1), Is.True);
+            Assert.That(await WithinASecond(() => node.Host.Metrics.NTPv5AuthenticatedResponsesSent >= 1), Is.True);
 
         }
 
@@ -447,7 +447,7 @@ namespace cloud.charging.open.NTSServer.Tests
 
             var first = await plainClient.QueryTime();
             Assert.That(first.Success, Is.True, first.ErrorMessage);
-            Assert.That(node.Host.Metrics.NTPOverTLSResponsesSent, Is.EqualTo(1));
+            Assert.That(await WithinASecond(() => node.Host.Metrics.NTPOverTLSResponsesSent == 1), Is.True);
 
             // 2. Enable clientCertificates (mTLS) and import a trusted ClientRoot CA.
             var trustedClientCA   = MakeCA("Trusted Client Root CA");
@@ -496,7 +496,7 @@ namespace cloud.charging.open.NTSServer.Tests
                                 );
             var withValidCert = await trustedClient.QueryTime();
             Assert.That(withValidCert.Success, Is.True, withValidCert.ErrorMessage);
-            Assert.That(node.Host.Metrics.NTPOverTLSResponsesSent, Is.EqualTo(2));
+            Assert.That(await WithinASecond(() => node.Host.Metrics.NTPOverTLSResponsesSent == 2), Is.True);
 
         }
 
@@ -546,6 +546,8 @@ namespace cloud.charging.open.NTSServer.Tests
 
             var query       = await client.QueryTime(NTSKEResponse: keyExchange.Response, Timeout: TimeSpan.FromSeconds(5));
             Assert.That(query.Success, Is.True, query.ErrorMessage);
+
+            Assert.That(await WithinASecond(() => node.Host.Metrics.NTPResponsesSent >= 1), Is.True);
 
             var metricsJson = node.Host.MetricsJSON();
             Assert.That(metricsJson["ntpRequestsDenied"]!.Value<Int64>(), Is.GreaterThanOrEqualTo(1));
@@ -614,6 +616,11 @@ namespace cloud.charging.open.NTSServer.Tests
             Assert.That(node.Host.Identity.Chain,        Has.Count.EqualTo(1));
             Assert.That(node.Host.Generations,           Is.EqualTo(1));
             Assert.That(node.LastTLSError,               Is.Null);
+
+            // The first handshake of a process pays for all the code that runs for the first
+            // time, and on a busy machine that alone may take longer than the timeout. This one
+            // pays, whatever comes of it, so that those below are about the certificates.
+            await ClientOf(node).GetNTSKERecords();
 
             // 1. Verify live TLS 1.3 handshake validates leaf1 + intermediate against root CA alone.
             using var trustedRoot = X509CertificateLoader.LoadCertificate(root.Certificate.GetEncoded());
