@@ -718,6 +718,103 @@ namespace cloud.charging.open.NTSServer.Tests
 
         #endregion
 
+        #region PEMFiles_AreReadWithoutLockingOutTheProgramThatRenewsThem(HowHeld)
+
+        /// <summary>
+        /// Windows checks the sharing of a file in both directions: a file another
+        /// program has open for writing or for deleting can only be read by one who
+        /// allows just that - and only such a reader does not turn away a program
+        /// that renews the certificate in the same moment. Linux locks nobody out,
+        /// so there this holds anyway.
+        /// </summary>
+        [TestCase("writing")]
+        [TestCase("deleting")]
+        public async Task PEMFiles_AreReadWithoutLockingOutTheProgramThatRenewsThem(String HowHeld)
+        {
+
+            var directory = Path.Combine(Path.GetTempPath(), "NTSPems-" + Guid.NewGuid().ToString("N")[..10]);
+            Directory.CreateDirectory(directory);
+            directories.Add(directory);
+
+            var root          = MakeCA("PEM Root CA");
+            var leaf1         = MakeLeaf("localhost", root.Certificate, root.PrivateKey, "ECDSA");
+            var leaf2         = MakeLeaf("localhost", root.Certificate, root.PrivateKey, "Ed25519");
+            var fingerprint2  = Convert.ToHexString(SHA256.HashData(leaf2.Certificate.GetEncoded()));
+
+            var fullchainPath = Path.Combine(directory, "fullchain.pem");
+            var privkeyPath   = Path.Combine(directory, "privkey.pem");
+            var combinedPath  = Path.Combine(directory, "combined.pem");
+
+            File.WriteAllText(fullchainPath, ToPEM(leaf1.Certificate));
+            File.WriteAllText(privkeyPath,   ToPEM(leaf1.PrivateKey));
+            File.WriteAllText(combinedPath,  ToPEM(leaf2.Certificate) + ToPEM(leaf2.PrivateKey));
+
+            FileStream HeldByAnotherProgram(String FilePath)
+
+                => HowHeld == "writing"
+                       ? new (FilePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)
+                       : new (FilePath, FileMode.Open, FileAccess.Read,  FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.DeleteOnClose);
+
+            var configFile = Path.Combine(directory, "configuration.json");
+            File.WriteAllText(
+                configFile,
+                new JObject(
+                    new JProperty(TimeServerSettings.SectionName, new JObject(
+                        new JProperty("listen",    "127.0.0.1"),
+                        new JProperty("ntsKEPort", TestPorts.Free().ToUInt16()),
+                        new JProperty("ntpPort",   UDPPorts.Free().ToUInt16()),
+                        new JProperty("hostname",  "localhost"),
+                        new JProperty("ssh",       new JObject(
+                            new JProperty("port", TestPorts.Free().ToUInt16())
+                        )),
+                        new JProperty("tls",       new JObject(
+                            new JProperty("fullchain",  "fullchain.pem"),
+                            new JProperty("privateKey", "privkey.pem")
+                        ))
+                    ))
+                ).ToString()
+            );
+
+            // The watcher is kept out of this: only Reload() reads the files.
+            var node = new NTSServerNode(
+                           HTTPPort:              TestPorts.Free(),
+                           AccountsPath:          Path.Combine(directory, "accounts"),
+                           ConfigFile:            new cloud.charging.open.protocols.WWCP.Node.Configuration.WWCPConfigFile(configFile),
+                           CertificatesPath:      Path.Combine(directory, "certificates"),
+                           LogToConsole:          false,
+                           BridgeDebugLog:        false,
+                           SSH:                   new cloud.charging.open.protocols.WWCP.Node.SecureShell.SSHSettings(Enabled: false),
+                           TLSFileCheckInterval:  TimeSpan.FromHours(1)
+                       );
+            nodes.Add(node);
+            await node.Start();
+
+            File.WriteAllText(fullchainPath, ToPEM(leaf2.Certificate));
+            File.WriteAllText(privkeyPath,   ToPEM(leaf2.PrivateKey));
+
+            using (HeldByAnotherProgram(fullchainPath))
+            using (HeldByAnotherProgram(privkeyPath))
+            using (HeldByAnotherProgram(combinedPath))
+            {
+
+                await node.Reload();
+
+                Assert.Multiple(() => {
+
+                    Assert.That(node.LastTLSError,              Is.Null);
+                    Assert.That(node.Host.Identity.Fingerprint, Is.EqualTo(fingerprint2));
+
+                    Assert.That(NTSKETLSIdentity.TryFromFiles(fullchainPath, privkeyPath, out _, out var filesError), Is.True, filesError);
+                    Assert.That(NTSKETLSIdentity.TryFromFile (combinedPath,  "combined",  out _, out var fileError),  Is.True, fileError);
+
+                });
+
+            }
+
+        }
+
+        #endregion
+
         #region DedicatedNTSSSHListener_RunsWithoutAdminSSH_RefusesShell_EnforcesAccessList_AndRebindsPort()
 
         [Test]

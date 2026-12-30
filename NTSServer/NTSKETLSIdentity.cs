@@ -180,6 +180,40 @@ namespace cloud.charging.open.NTSServer
         #endregion
 
 
+        #region (internal static) ReadSharedBytes(FilePath)
+
+        /// <summary>
+        /// Read a file another program may write or delete at any time.
+        /// </summary>
+        /// <remarks>
+        /// File.ReadAllBytes(...) shares a file for reading only. On Windows that
+        /// turns away an ACME client that renews the certificate in the very moment
+        /// it is looked at. What is read here may therefore be half written: such a
+        /// file is refused or, at the latest, read again at the next check, as its
+        /// digest has changed by then. Moving another file over this one is still
+        /// refused by Windows while it is read, whatever is shared: the file is
+        /// therefore closed as soon as its content is known.
+        /// </remarks>
+        internal static Byte[] ReadSharedBytes(String FilePath)
+        {
+
+            using var file    = new FileStream(
+                                    FilePath,
+                                    FileMode.Open,
+                                    FileAccess.Read,
+                                    FileShare.ReadWrite | FileShare.Delete
+                                );
+
+            using var content = new MemoryStream();
+
+            file.CopyTo(content);
+
+            return content.ToArray();
+
+        }
+
+        #endregion
+
         #region (static) TryFromFile(FilePath, Source, out Identity, out Error)
 
         /// <summary>
@@ -200,7 +234,7 @@ namespace cloud.charging.open.NTSServer
 
             try
             {
-                content = File.ReadAllBytes(FilePath);
+                content = ReadSharedBytes(FilePath);
             }
             catch (Exception e)
             {
@@ -259,7 +293,7 @@ namespace cloud.charging.open.NTSServer
 
             try
             {
-                certBytes = File.ReadAllBytes(CertificatePath);
+                certBytes = ReadSharedBytes(CertificatePath);
             }
             catch (Exception e)
             {
@@ -271,7 +305,7 @@ namespace cloud.charging.open.NTSServer
             {
                 try
                 {
-                    keyBytes = File.ReadAllBytes(KeyPath);
+                    keyBytes = ReadSharedBytes(KeyPath);
                 }
                 catch (Exception e)
                 {

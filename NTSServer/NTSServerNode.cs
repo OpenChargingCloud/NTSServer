@@ -758,9 +758,9 @@ namespace cloud.charging.open.NTSServer
 
                 try
                 {
-                    certBytes = File.ReadAllBytes(tlsFiles.FullChain!);
+                    certBytes = NTSKETLSIdentity.ReadSharedBytes(tlsFiles.FullChain!);
                     if (tlsFiles.PrivateKey is not null)
-                        keyBytes = File.ReadAllBytes(tlsFiles.PrivateKey);
+                        keyBytes = NTSKETLSIdentity.ReadSharedBytes(tlsFiles.PrivateKey);
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
