@@ -500,11 +500,9 @@ namespace cloud.charging.open.NTSServer
             // The server the reference identifier names, and whose stratum,
             // root delay and root dispersion this server's are built on - see
             // SystemPeer.
-            var trusted  = verdict.Results.
-                                   Where  (TimeSyncVerdict.CanBeTrusted).
-                                   ToArray();
+            var believed = Believed(verdict);
 
-            var peer     = SystemPeer(trusted, systemPeer, verdict.Offset.Value, group.Sources.MaxDeviation);
+            var peer     = SystemPeer(believed, systemPeer, verdict.Offset.Value);
 
             lastGood         = at;
             lastProblem      = null;
@@ -530,7 +528,7 @@ namespace cloud.charging.open.NTSServer
                 synchronized       = true;
                 synchronizedSince  = at;
 
-                Announce(trusted);
+                Announce(believed);
 
                 Description        = Describe(peer, verdict);
                 said               = Description;
@@ -585,7 +583,7 @@ namespace cloud.charging.open.NTSServer
                 samples.Add((at, offset));
                 outliersInARow = 0;
 
-                Announce(trusted);
+                Announce(believed);
 
                 log.Warning(String.Create(CultureInfo.InvariantCulture,
                                 $"The time handed out was stepped by {jump.TotalMilliseconds:+0.000;-0.000} ms: the upstream time servers found it further off than the step threshold " +
@@ -639,7 +637,7 @@ namespace cloud.charging.open.NTSServer
                          Settings.Poll,
                          Settings.Slew);
 
-            Announce(trusted);
+            Announce(believed);
 
             OnMeasured?.Invoke(clock.GetUtcNow());
 
@@ -986,7 +984,26 @@ namespace cloud.charging.open.NTSServer
 
         #endregion
 
-        #region (internal static) SystemPeer(Trusted, Named, Median, MaxDeviation)
+        #region (internal static) Believed(Verdict)
+
+        /// <summary>
+        /// The servers whose answers the time of a round is made of: those that
+        /// gave an authenticated answer and that Norn did not set aside.
+        /// </summary>
+        /// <remarks>
+        /// Norn sets aside whom the others outvoted, and who does not know the
+        /// time to within a second. Neither says anything about the time handed
+        /// out: not what it is described by, and not whether a leap second comes.
+        /// </remarks>
+        internal static NTSMeasurementResult[] Believed(TimeSyncVerdict Verdict)
+
+            => [.. Verdict.Results.
+                           Where(TimeSyncVerdict.CanBeTrusted).
+                           Where(result => !Verdict.SetAside.Contains(result))];
+
+        #endregion
+
+        #region (internal static) SystemPeer(Believed, Named, Median)
 
         /// <summary>
         /// The server this server's description is built on: the one named
@@ -1000,36 +1017,20 @@ namespace cloud.charging.open.NTSServer
         /// renamed its reference with every round would be described anew with
         /// every round. The time is the median's either way; the system peer
         /// only describes it - and so it is one of the servers the median is
-        /// made of. Where a majority outvoted the rest, Norn takes the median
-        /// of that majority only, and a server further than the group's
-        /// MaxDeviation from it is one of the outvoted: its stratum and root
-        /// dispersion say nothing about the time handed out.
+        /// made of. An outvoted one may be close to it all the same, where it
+        /// claims to be more exact than it is: how far off a server may be is
+        /// its root distance, and Norn has asked for that already.
         /// </remarks>
-        /// <param name="Trusted">The authenticated answers of the round.</param>
+        /// <param name="Believed">The servers the time of the round is made of, at least one.</param>
         /// <param name="Named">The server named last time, if any.</param>
         /// <param name="Median">The time of the round, as an offset.</param>
-        /// <param name="MaxDeviation">How far apart the group allows its servers to be.</param>
-        internal static NTSMeasurementResult SystemPeer(IReadOnlyList<NTSMeasurementResult>  Trusted,
+        internal static NTSMeasurementResult SystemPeer(IReadOnlyList<NTSMeasurementResult>  Believed,
                                                         String?                              Named,
-                                                        TimeSpan                             Median,
-                                                        TimeSpan                             MaxDeviation)
-        {
+                                                        TimeSpan                             Median)
 
-            var agreeing = Trusted.Where  (result => (result.NTP!.Offset - Median).Duration() < MaxDeviation).
-                                   ToArray();
-
-            // Never empty while the median is the median of answers - the one
-            // closest to it is within any deviation that let it be one - but
-            // were it, the closest of all is still a better description than
-            // none.
-            if (agreeing.Length == 0)
-                agreeing = [.. Trusted];
-
-            return agreeing.FirstOrDefault(result => result.ServerHostname.ToString().TrimEnd('.') == Named)
-                       ?? agreeing.OrderBy(result => (result.NTP!.Offset - Median).Duration()).
-                                   First();
-
-        }
+            => Believed.FirstOrDefault(result => result.ServerHostname.ToString().TrimEnd('.') == Named)
+                   ?? Believed.OrderBy(result => (result.NTP!.Offset - Median).Duration()).
+                               First();
 
         #endregion
 
@@ -1040,7 +1041,8 @@ namespace cloud.charging.open.NTSServer
         /// </summary>
         /// <remarks>
         /// Servers that all answered and disagree are not "nobody answered",
-        /// which is what this said when Norn first told them apart.
+        /// which is what this said when Norn first told them apart. Nor are
+        /// servers that answered and do not know the time to within a second.
         /// </remarks>
         internal static String WhyNotUsable(TimeSyncVerdict  Verdict,
                                             String           GroupId)
@@ -1049,6 +1051,9 @@ namespace cloud.charging.open.NTSServer
             var problems = Verdict.Results.
                                    Where (result => !TimeSyncVerdict.CanBeTrusted(result)).
                                    Select(result => $"{result.ServerHostname.ToString().TrimEnd('.')}: {result.ErrorMessage?.ToString() ?? result.NTP?.ErrorMessage?.ToString() ?? TimeSyncVerdict.SignatureProblem(result) ?? "no authenticated answer"}").
+                                   Concat(Verdict.SetAside.
+                                                  Where (result => result.NTP!.RootDistanceSeconds >= TimeSyncVerdict.MaxRootDistance).
+                                                  Select(result => String.Create(CultureInfo.InvariantCulture, $"{result.ServerHostname.ToString().TrimEnd('.')}: may be {result.NTP!.RootDistanceSeconds:0.0} s off by its own account"))).
                                    ToArray();
 
             var why      = problems.Length > 0
@@ -1056,8 +1061,11 @@ namespace cloud.charging.open.NTSServer
                                : "";
 
             return Verdict.Outcome switch {
+                       TimeSyncOutcome.TooFewServers
+                           when Verdict.SetAside.Count > 0  => $"{Verdict.Answered} of the NTS group '{GroupId}' knows the time to within {TimeSyncVerdict.MaxRootDistance:0} s, and {Verdict.Required} must{why}",
                        TimeSyncOutcome.TooFewServers    => $"{Verdict.Answered} of the NTS group '{GroupId}' answered, and {Verdict.Required} must{why}",
                        TimeSyncOutcome.ServersDisagree  => $"the servers of the NTS group '{GroupId}' disagree - {Verdict}{why}",
+                       _ when Verdict.SetAside.Count > 0    => $"nobody of the NTS group '{GroupId}' knows the time to within {TimeSyncVerdict.MaxRootDistance:0} s{why}",
                        _                                => $"nobody of the NTS group '{GroupId}' answered{why}"
                    };
 
